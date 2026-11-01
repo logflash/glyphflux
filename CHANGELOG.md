@@ -1,5 +1,11 @@
 # glyphflux
 
+## 0.1.8
+
+### Patch Changes
+
+- 3498799: Avoid decoding cached SDF glyph pairs again when multiple endpoints load a shared prepared manifest. Decode base64 pixel data with a direct byte loop instead of a per-byte iterator callback, reducing preparation time without changing the rendered glyphs.
+
 ## 0.1.7
 
 ### Patch Changes
