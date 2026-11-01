@@ -632,7 +632,22 @@ try {
   )
   assert.equal(requests.get('/serif-outline.otf') ?? 0, 0)
 
-  await page.evaluate(() => window.fontMorphFixture.prepareUnknown())
+  const repeatedDecodes = await page.evaluate(async (distances) => {
+    const original = window.atob
+    let decodes = 0
+    window.atob = (value) => {
+      if (distances.includes(value)) decodes++
+      return original(value)
+    }
+    try {
+      // A different text request returns the same multi-entry manifest.
+      await window.fontMorphFixture.prepareUnknown()
+      return decodes
+    } finally {
+      window.atob = original
+    }
+  }, [serializeEndpoint(sdfGlyph.source).distanceBase64, serializeEndpoint(sdfGlyph.target).distanceBase64])
+  assert.equal(repeatedDecodes, 0, 'a shared manifest must not decode cached SDF pixels again')
   assert.equal(requests.get('/sans-outline.otf'), 1, 'unknown text should use the worker fallback')
   assert.equal(requests.get('/serif-outline.otf'), 1, 'unknown text should use the worker fallback')
 

@@ -5,6 +5,7 @@ import type { Font, PathCommand, RenderOptions } from 'opentype.js'
 import type { FontMorphCompiledRun } from './contracts/font'
 import type { FontMorphSdfGlyphPair, FontMorphSerializedSdfGlyphPair } from './contracts/sdf'
 import { fontMorphSdfCoverageRamp, renderFontMorphSdfAlphaFrame } from './sdf-runtime'
+import { decodeBase64 } from './base64'
 import {
   DEFAULT_FONT_MORPH_DURATION_MS,
   easedOutlineProgress,
@@ -2294,6 +2295,9 @@ function registerPreparedManifest(manifest: FontMorphPreparedManifest | undefine
   }
   if (manifest.version !== 2) return
   for (const [key, morph] of Object.entries(manifest.sdfMorphs)) {
+    // Several endpoints can resolve the same manifest concurrently. Its SDF
+    // pixels are immutable, so each pair only needs to be decoded once.
+    if (preparedSdfCache.has(key)) continue
     preparedSdfCache.set(key, {
       sourceRun: morph.sourceRun,
       targetRun: morph.targetRun,
@@ -2313,11 +2317,6 @@ function registerPreparedManifest(manifest: FontMorphPreparedManifest | undefine
       ),
     })
   }
-}
-
-function decodeBase64(value: string) {
-  const binary = atob(value)
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0))
 }
 
 function reversePreparedSdf(morph: PreparedSdfData): PreparedSdfData {
