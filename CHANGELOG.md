@@ -1,5 +1,11 @@
 # glyphflux
 
+## 0.2.0
+
+### Minor Changes
+
+- bc91326: Support reversing in-progress font morphs from the last rendered frame, preserving visual continuity across repeated interruptions. Record reversal progress for accurate replay and cancel active morphs when the document language changes.
+
 ## 0.1.8
 
 ### Patch Changes
