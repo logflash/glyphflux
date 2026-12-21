@@ -5,6 +5,18 @@ function clamp(value: number) {
   return Math.min(1, Math.max(0, value))
 }
 
+/** A traversal stays in the original endpoint space, including after a reversal. */
+export interface MorphSegment {
+  from: number
+  to: 0 | 1
+}
+
+export function segmentProgress(progress: number, segment?: MorphSegment) {
+  const t = clamp(progress)
+  if (!segment) return t
+  return segment.from * (1 - t) + segment.to * t
+}
+
 /** Timed outlines accelerate and settle gently, with zero speed at each end. */
 export function easedOutlineProgress(progress: number) {
   const value = clamp(progress)

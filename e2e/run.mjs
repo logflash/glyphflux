@@ -696,6 +696,52 @@ try {
   )
   await assertInkCovered('svg.font-morph-director-layer')
   await page.evaluate(() => window.fontMorphFixture.stopReplay())
+
+  // Exercise both directions without letting the initial animation settle.
+  await page.reload({ waitUntil: 'networkidle' })
+  await page.evaluate(async () => {
+    await document.fonts.ready
+    await window.fontMorphFixture.prepare()
+    window.fontMorphFixture.begin()
+    window.fontMorphFixture.show('serif')
+  })
+  await page.waitForFunction(() => window.fontMorphFixture.events.length === 1)
+  await page.waitForTimeout(600)
+  const turns = await page.evaluate(async () => {
+    const fixture = window.fontMorphFixture
+    const layer = document.querySelector('canvas.font-morph-layer')
+    if (!layer) throw new Error('Expected live SDF canvas')
+    for (let i = 0; i < 11; i++) {
+      const pixels = layer.toDataURL()
+      fixture.begin()
+      fixture.show(i % 2 ? 'serif' : 'sans')
+      if (layer !== document.querySelector('.font-morph-layer') || layer.toDataURL() !== pixels) {
+        throw new Error('Interrupted morph reset its canvas')
+      }
+      await new Promise(requestAnimationFrame)
+    }
+    return fixture.events
+  })
+  assert.equal(turns.length, 12)
+  for (const [i, turn] of turns.slice(1).entries()) {
+    assert.equal(turn.segment.to, i % 2)
+    assert.ok(turn.segment.from > 0 && turn.segment.from < 1)
+    assert.equal(turn.duration, turns[0].duration * Math.abs(turn.segment.from - turn.segment.to))
+  }
+  await page.waitForFunction(() => !document.documentElement.hasAttribute('data-font-morph-active'))
+  await page.evaluate(() => window.fontMorphFixture.prepareReplay())
+  const turnDuration = turns.at(-1).duration
+  const hashes = []
+  for (const fraction of [0, 0.5, 0.25, 0.5, 0.95]) {
+    const sample = await replayFrameAt(turnDuration * fraction)
+    assert.ok(sample.alphaPixels > 0)
+    hashes.push(sample.hash)
+  }
+  assert.equal(hashes[1], hashes[3], 'seeking retains the reversed frame')
+  assert.notEqual(hashes[0], hashes[4])
+  const result = await page.evaluate((time) => window.fontMorphFixture.replayAt(time), turnDuration)
+  assert.equal(result.destinationVisible, true)
+  await page.evaluate(() => window.fontMorphFixture.stopReplay())
   assert.deepEqual(errors, [])
 
   console.log(`Glyphflux browser checks passed (preparation ${preparation.toFixed(1)}ms)`)

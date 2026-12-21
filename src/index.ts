@@ -10,6 +10,8 @@ import {
   DEFAULT_FONT_MORPH_DURATION_MS,
   easedOutlineProgress,
   endpointHandoffOpacities,
+  segmentProgress,
+  type MorphSegment,
 } from './timing'
 
 export {
@@ -188,6 +190,8 @@ interface GlyphEndpoint extends RecordedGlyphEndpoint {
 interface RecordedFontMorph {
   version: 2
   key: string
+  /** Present when a new navigation turns an in-flight morph around. */
+  segment?: MorphSegment
   /** Time spent showing the stationary source outline before interpolation. */
   leadIn?: number
   duration: number
@@ -387,6 +391,7 @@ interface EndpointVisibilityLock {
 
 interface ActiveMorph {
   key: string
+  reverse?: () => void
   source: GlyphEndpoint
   layer: SVGSVGElement | HTMLElement
   startedAt: number
@@ -3445,12 +3450,14 @@ function emitRecordedMorph(
   duration: number,
   source: GlyphEndpoint,
   target: GlyphEndpoint,
+  segment?: MorphSegment,
 ) {
   source.element.ownerDocument.defaultView?.dispatchEvent(
     new CustomEvent<RecordedFontMorph>(FONT_MORPH_RECORD_EVENT, {
       detail: {
         version: 2,
         key,
+        ...(segment && { segment }),
         leadIn,
         duration,
         settledTextHold: SETTLED_TEXT_HOLD_MS,
@@ -3554,7 +3561,19 @@ async function animateTo(morph: ActiveMorph, targetElement: HTMLElement) {
   }
 
   const duration = Math.max(1, readDuration())
-  const startedAt = performance.now()
+  let startedAt = performance.now()
+  let segment: MorphSegment = { from: 0, to: 1 }
+  let segmentDuration = duration
+  let linearProgress = 0
+  morph.reverse = () => {
+    // Reuse the last painted geometry, including the original easing curve.
+    // Recompiling a swapped pair can choose a different contour correspondence.
+    segment = { from: linearProgress, to: segment.to === 1 ? 0 : 1 }
+    segmentDuration = Math.max(1, duration * Math.abs(segment.to - segment.from))
+    startedAt = performance.now()
+    morph.handoffElement = null
+    emitRecordedMorph(morph.key, 0, segmentDuration, session.source, session.target, segment)
+  }
   const targetHandoffLayer = createInitialDomLayer(target, false, morph.blendRoot)
   targetHandoffLayer.classList.remove('font-morph-layer')
   targetHandoffLayer.classList.add('font-morph-target-layer')
@@ -3579,14 +3598,15 @@ async function animateTo(morph: ActiveMorph, targetElement: HTMLElement) {
   const paint = (time: number) => {
     if (activeMorph !== morph) return
     refreshBlendRoot(morph.blendRoot, morph.layer.ownerDocument)
-    const linearProgress = Math.min(1, (time - startedAt) / duration)
+    const elapsed = (time - startedAt) / segmentDuration
+    linearProgress = segmentProgress(elapsed, segment)
     const geometryProgress = transitionEase(linearProgress)
+    const returning = segment.to === 0
     const currentTarget = findMatchingEndpoint(
       morph.layer.ownerDocument,
       morph.key,
-      target,
+      returning ? morph.source : target,
       target.text,
-      morph.source.element,
     )
     // Navigation, active-navbar styling, resizing, orientation changes, and
     // scrolling can all reflow the destination while the morph is moving.
@@ -3594,10 +3614,11 @@ async function animateTo(morph: ActiveMorph, targetElement: HTMLElement) {
     // box. If that endpoint leaves the capture frame (or is replaced by a
     // different locale/message), settle on the real post-navigation DOM.
     if (currentTarget) {
-      session.setEndpoints(morph.source, currentTarget)
+      if (returning) session.setEndpoints(currentTarget, session.target)
+      else session.setEndpoints(session.source, currentTarget)
       startEndpointHandoff(morph, currentTarget.element)
     }
-    const currentRect = interpolateRect(morph.source.rect, session.target.rect, geometryProgress)
+    const currentRect = interpolateRect(session.source.rect, session.target.rect, geometryProgress)
     if (!currentTarget && !isInCaptureFrame(currentRect)) {
       cleanup(morph)
       return
@@ -3611,7 +3632,7 @@ async function animateTo(morph: ActiveMorph, targetElement: HTMLElement) {
     if (morph.sourceHandoffLayer) {
       setDomHandoffLayerBox(
         morph.sourceHandoffLayer,
-        morph.source.rect,
+        session.source.rect,
         currentRect,
         morph.layer.ownerDocument,
         morph.blendRoot,
@@ -3635,7 +3656,7 @@ async function animateTo(morph: ActiveMorph, targetElement: HTMLElement) {
     }
     session.render(geometryProgress, easedOutlineProgress(linearProgress), handoff.renderer)
 
-    if (linearProgress < 1) {
+    if (elapsed < 1) {
       morph.frame = requestAnimationFrame(paint)
     } else {
       // Reveal the real endpoint in this paint. A separate frame of the
@@ -3842,12 +3863,13 @@ export function createFontMorphFrameRenderer() {
     // appeared may never leak backward into an earlier frame.
     if (state && frame.progress < state.lastProgress) clear()
 
+    const returning = payload.segment?.to === 0
     if (frame.phase === 'settled' || frame.progress >= 1) {
       clear()
       const currentTarget = findMatchingEndpoint(
         frame.document,
         payload.key,
-        payload.target,
+        returning ? payload.source : payload.target,
         frame.text,
       )
       frame.document.documentElement.dataset.fontMorphFallback = ''
@@ -3929,9 +3951,11 @@ export function createFontMorphFrameRenderer() {
       payload.target,
       translatedText,
     )
-    if (currentTarget) {
+    const destination = returning ? currentSource : currentTarget
+    if (destination) {
       state.sawTarget = true
-      state.session.setEndpoints(state.session.source, currentTarget)
+      if (returning) state.session.setEndpoints(destination, state.session.target)
+      else state.session.setEndpoints(state.session.source, destination)
     }
     if (!state.session.available) {
       restoreFrameHandoffs(state)
@@ -3947,7 +3971,7 @@ export function createFontMorphFrameRenderer() {
     }
     const sourceHandoffLayer = syncFrameDomHandoff(state, 'source', currentSource)
     const targetHandoffLayer = syncFrameDomHandoff(state, 'target', currentTarget)
-    const linearProgress = Math.min(1, Math.max(0, frame.progress))
+    const linearProgress = segmentProgress(frame.progress, payload.segment)
     const geometryProgress = transitionEase(linearProgress)
     const currentRect = interpolateRect(
       state.session.source.rect,
@@ -3955,8 +3979,8 @@ export function createFontMorphFrameRenderer() {
       geometryProgress,
     )
     if (
-      (!currentTarget && state.sawTarget && !isInCaptureFrame(currentRect)) ||
-      (currentTarget && !isInCaptureFrame(currentTarget.rect) && !isInCaptureFrame(currentRect))
+      (!destination && state.sawTarget && !isInCaptureFrame(currentRect)) ||
+      (destination && !isInCaptureFrame(destination.rect) && !isInCaptureFrame(currentRect))
     ) {
       restoreFrameHandoffs(state)
       state.session.element.style.display = 'none'
@@ -4006,7 +4030,8 @@ export function createFontMorphFrameRenderer() {
 
 /**
  * Captures the currently mounted endpoint and waits for navigation to mount
- * another element with the same key. The recorded geometry is relative to the
+ * another element with the same key. Navigating back with that key during
+ * playback reverses the active animation. The recorded geometry is relative to the
  * configured capture frame; recordings contain no renderer frames or geometry.
  */
 export function beginFontMorph(key: string) {
@@ -4017,6 +4042,11 @@ export function beginFontMorph(key: string) {
     return false
   }
 
+  if (activeMorph?.key === key && activeMorph.finishing) {
+    if (activeMorph.reverse) activeMorph.reverse()
+    else cleanup(activeMorph) // Still holding the original endpoint during preparation.
+    return true
+  }
   if (activeMorph) cleanup(activeMorph)
   const sourceElement = findEndpointElement(key)
   if (!sourceElement) return false
@@ -4029,7 +4059,13 @@ export function beginFontMorph(key: string) {
   const blendRoot = createBlendRoot(source)
   const layer = createInitialDomLayer(source, false, blendRoot)
 
+  const language = document.documentElement.lang
   const observer = new MutationObserver(() => {
+    // A translated heading can reuse the key but needs new outlines.
+    if (document.documentElement.lang !== language) {
+      cleanup(morph)
+      return
+    }
     const destination = findEndpointElement(key, sourceElement)
     if (destination) void animateTo(morph, destination)
   })
@@ -4049,6 +4085,7 @@ export function beginFontMorph(key: string) {
   }
   activeMorph = morph
   document.documentElement.dataset.fontMorphActive = key
+  observer.observe(document.documentElement, { attributeFilter: ['lang'] })
   observer.observe(document.body, { childList: true, subtree: true })
   morph.timeout = window.setTimeout(() => cleanup(morph), DESTINATION_TIMEOUT_MS)
   void prepareFontMorph(key).catch(() => undefined)

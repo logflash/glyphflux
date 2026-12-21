@@ -3,9 +3,23 @@ import {
   DEFAULT_FONT_MORPH_DURATION_MS,
   easedOutlineProgress,
   endpointHandoffOpacities,
+  segmentProgress,
 } from '../timing'
 
 describe('endpoint handoff timing', () => {
+  it('retraces the same outline clock across Back, Forward and replay seeks', () => {
+    const back = { from: 0.4, to: 0 } as const
+    expect(segmentProgress(0, back)).toBe(0.4)
+    const turn = segmentProgress(0.5, back)
+    expect(turn).toBeCloseTo(0.2)
+    const forward = { from: turn, to: 1 } as const
+    expect(segmentProgress(0, forward)).toBe(turn)
+    expect(segmentProgress(0.25, forward)).toBeCloseTo(0.4)
+    expect(segmentProgress(1, forward)).toBe(1)
+    expect(segmentProgress(1, back)).toBe(0)
+    expect(segmentProgress(-1, back)).toBe(0.4)
+  })
+
   it('slows timed outlines to a stop without changing their endpoints or reversal', () => {
     expect(easedOutlineProgress(-1)).toBe(0)
     expect(easedOutlineProgress(0)).toBe(0)
