@@ -97,7 +97,9 @@ const address = server.address()
 assert(address && typeof address !== 'string')
 
 const frames = []
-const viewport = { width: 800, height: 480 }
+// Use the desktop controls and crop the sidebar out of the recording.
+const frameSize = { width: 800, height: 480 }
+const viewport = { width: 1050, height: frameSize.height }
 const { browser, close } = await getBrowser()
 
 try {
@@ -115,16 +117,8 @@ try {
   await page.addStyleTag({
     content: `
       body { overflow: hidden; }
-      .demo { min-height: 480px; padding: 20px 36px; }
-      .demo-header { padding-bottom: 18px; }
-      .stage { height: 230px; }
-      .progress-control { padding-top: 16px; }
-      .status { margin-top: 7px; }
-      .view-demo { min-height: 480px; padding: 20px 36px; }
-      .view-demo-scene { min-height: 0; padding-top: 18px; }
-      .view-demo-copy { margin-top: 14px; }
-      .view-demo-action { margin-top: 14px; }
-      .demo-switch-link { visibility: hidden !important; }
+      main { padding: 36px; }
+      .stage, .view-heading-position { height: 232px; }
       #capture-pointer {
         position: fixed;
         z-index: 2147483647;
@@ -141,52 +135,25 @@ try {
         position: fixed;
         z-index: 2147483647;
         inset: 0;
-        background: #fff;
+        background: var(--paper);
         opacity: 0;
         pointer-events: none;
       }
     `,
   })
-  await page.evaluate(
-    ({ packageName }) => {
-      const escaped = packageName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const pattern = new RegExp(escaped, 'gi')
-      const scrub = () => {
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-          acceptNode: (node) =>
-            node.parentElement?.matches('script, style')
-              ? NodeFilter.FILTER_REJECT
-              : NodeFilter.FILTER_ACCEPT,
-        })
-        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-          if (node.nodeValue && pattern.test(node.nodeValue)) {
-            node.nodeValue = node.nodeValue.replace(pattern, 'The library')
-          }
-          pattern.lastIndex = 0
-        }
-        const eyebrow = document.querySelector('.eyebrow')
-        if (eyebrow && eyebrow.textContent !== 'Same text · different fonts') {
-          eyebrow.textContent = 'Same text · different fonts'
-        }
-      }
-      window.__neutralizeDemoBrand = scrub
-      scrub()
-      new MutationObserver(scrub).observe(document.body, {
-        childList: true,
-        characterData: true,
-        subtree: true,
-      })
-      const pointer = document.createElement('span')
-      pointer.id = 'capture-pointer'
-      pointer.setAttribute('aria-hidden', 'true')
-      document.body.append(pointer)
-      const curtain = document.createElement('span')
-      curtain.id = 'capture-curtain'
-      curtain.setAttribute('aria-hidden', 'true')
-      document.body.append(curtain)
-    },
-    { packageName: packageMetadata.name },
-  )
+  const main = await page.locator('main').boundingBox()
+  assert(main && main.width === frameSize.width)
+  const clip = { x: main.x, y: 0, ...frameSize }
+  await page.evaluate(() => {
+    const pointer = document.createElement('span')
+    pointer.id = 'capture-pointer'
+    pointer.setAttribute('aria-hidden', 'true')
+    document.body.append(pointer)
+    const curtain = document.createElement('span')
+    curtain.id = 'capture-curtain'
+    curtain.setAttribute('aria-hidden', 'true')
+    document.body.append(curtain)
+  })
 
   const pointer = { x: 0, y: 0 }
   const setPointer = async (x, y) => {
@@ -201,27 +168,22 @@ try {
     )
   }
   const capture = async (delay = frameDelay) => {
-    await page.evaluate(() => window.__neutralizeDemoBrand?.())
-    const brandingVisible = await page.evaluate(
-      (packageName) =>
-        document.body.innerText.toLowerCase().includes(packageName.toLowerCase()),
-      packageMetadata.name,
-    )
-    assert.equal(brandingVisible, false, 'capture frames must remain package-name neutral')
+    const sidebar = await page.locator('.project').boundingBox()
+    assert(sidebar && sidebar.x + sidebar.width <= clip.x, 'sidebar overlaps capture')
     const controlledLayout = await page.evaluate(() => {
       const source = document.querySelector('.source-caption')?.getBoundingClientRect()
       const target = document.querySelector('.target-caption')?.getBoundingClientRect()
       return source && target ? { source: source.left, target: target.right } : null
     })
     if (controlledLayout) {
-      assert(controlledLayout.source < viewport.width / 4, 'source caption must stay left-aligned')
+      assert(controlledLayout.source < clip.x + clip.width / 4, 'source caption must stay left-aligned')
       assert(
-        controlledLayout.target > (viewport.width * 3) / 4,
+        controlledLayout.target > clip.x + (clip.width * 3) / 4,
         'target caption must stay right-aligned',
       )
     }
     frames.push({
-      png: await page.screenshot({ type: 'png', clip: { x: 0, y: 0, ...viewport } }),
+      png: await page.screenshot({ type: 'png', clip }),
       delay,
     })
   }
@@ -247,10 +209,11 @@ try {
       await capture(55)
     }
   }
-  const centerOf = async (locator) => {
+  const pointerTarget = async (locator) => {
     const box = await locator.boundingBox()
     assert(box)
-    return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    // Point at the control without covering its label.
+    return { x: box.x + 14, y: box.y + box.height / 2 }
   }
   const sliderPoint = async (progress) => {
     const box = await page.locator('#progress').boundingBox()
@@ -298,7 +261,7 @@ try {
   }
   const selectLocale = async (locale) => {
     const select = page.locator('#locale')
-    await movePointer(await centerOf(select))
+    await movePointer(await pointerTarget(select))
     await select.selectOption(locale)
     await select.blur()
     await page.waitForFunction(
@@ -314,7 +277,7 @@ try {
   }
   const captureRouteTransition = async (locale, destination) => {
     const button = page.locator('.view-demo-action button')
-    await movePointer(await centerOf(button))
+    await movePointer(await pointerTarget(button))
     await capture(220)
     await button.click()
     await page.waitForURL(`**/${locale}/view/${destination}`)
@@ -363,8 +326,8 @@ try {
       document.querySelector('#view-locale')?.value === expected,
     firstViewLocale,
   )
-  const viewButtonCenter = await centerOf(page.locator('.view-demo-action button'))
-  await setPointer(viewButtonCenter.x, viewButtonCenter.y)
+  const viewButton = await pointerTarget(page.locator('.view-demo-action button'))
+  await setPointer(viewButton.x, viewButton.y)
   await fadeCurtain(0)
   await capture(420)
   let activeViewLocale = firstViewLocale

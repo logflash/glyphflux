@@ -5,6 +5,9 @@ network-free at runtime, and able to preserve OpenType shaping. All source fonts
 are licensed under the SIL Open Font License 1.1; the license text is in
 `OFL-1.1.txt`.
 
+The interface uses separate Latin WOFF2 subsets of IBM Plex Sans, JetBrains Mono
+and Source Serif 4 so its controls do not depend on the specimen fonts.
+
 The Noto sources were downloaded from the Google Fonts repository at pinned
 commit `809e4d8b8d7e9364a914909bb777679606c178b8`. The checked-in subsets can be
 reproduced from `demo/catalog.json` by explicitly running:

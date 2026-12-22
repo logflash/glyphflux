@@ -1,5 +1,4 @@
-import { Link } from '@tanstack/react-router'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { type CSSProperties, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   createFontMorphProgressController,
   DEFAULT_FONT_MORPH_DURATION_MS,
@@ -10,8 +9,12 @@ import { languageFor, profileFor, profileStyle } from './catalog'
 import { configureDemoGlyphflux } from './configureGlyphflux'
 import { DemoHeader } from './DemoHeader'
 import { loadManifest, type DemoManifest } from './demoData'
-import { clearRestoredRefreshFrame, persistControlledRefreshFrame } from './refreshFrame'
+import { clearRestoredRefreshFrame, persistControlledRefreshFrame, rememberEndpointMetrics } from './refreshFrame'
 import { useInkCentering } from './useInkCentering'
+import { persistProgress, resetEvent, sliderColor, storedProgress } from './progress'
+
+const stops = Array.from({ length: 33 }, (_, index) => sliderColor(index / 32))
+const track = `linear-gradient(to right in srgb, ${stops.join(', ')})`
 
 interface Box {
   left: number
@@ -54,26 +57,6 @@ interface SdfAppProps {
   onLocaleChange?: (locale: string) => void
 }
 
-const progressStorageKey = 'glyphflux:controlled-progress'
-
-function storedProgress() {
-  try {
-    const stored = Number.parseFloat(window.localStorage.getItem(progressStorageKey) ?? '')
-    if (Number.isFinite(stored)) return Math.min(1, Math.max(0, stored))
-  } catch {
-    // Storage can be unavailable in privacy-restricted browser contexts.
-  }
-  return 0.5
-}
-
-function persistProgress(progress: number) {
-  try {
-    window.localStorage.setItem(progressStorageKey, String(progress))
-  } catch {
-    // The demo remains fully functional when persistent storage is unavailable.
-  }
-}
-
 export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
   const [data, setData] = useState<DemoManifest | null>(null)
   const [locale, setLocale] = useState(() => languageFor(initialLocale).code)
@@ -104,6 +87,9 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
     const restored = storedProgress()
     progressRef.current = restored
     setProgress(restored)
+    const reset = () => setProgress(0.5)
+    window.addEventListener(resetEvent, reset)
+    return () => window.removeEventListener(resetEvent, reset)
   }, [])
 
   useEffect(() => setLocale(languageFor(initialLocale).code), [initialLocale])
@@ -122,8 +108,19 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
     void document.fonts.ready.then(update)
     const observer = new ResizeObserver(update)
     observer.observe(stage)
-    return () => observer.disconnect()
+    const theme = new MutationObserver(update)
+    theme.observe(document.documentElement, { attributeFilter: ['data-theme'] })
+    return () => {
+      observer.disconnect()
+      theme.disconnect()
+    }
   }, [sample])
+
+  useLayoutEffect(() => {
+    if (ready && sourceStackRef.current && targetStackRef.current) {
+      rememberEndpointMetrics(sourceStackRef.current, targetStackRef.current)
+    }
+  }, [layoutVersion, ready, locale])
 
   useEffect(() => {
     if (!ready) return
@@ -201,7 +198,7 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
     const currentBox = interpolatedBox(sourceBox, targetBox, progress)
     positionExactEndpoint(exactSourceRef.current, sourceBox, currentBox)
     positionExactEndpoint(exactTargetRef.current, targetBox, currentBox)
-    clearRestoredRefreshFrame('controlled')
+    if (ready) clearRestoredRefreshFrame('controlled')
   }, [handoff.renderer, layoutVersion, locale, progress, ready])
 
   return (
@@ -214,8 +211,7 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
     >
       <DemoHeader
         locale={locale}
-        title="Controlled transition"
-        selectId="locale"
+        mode="controlled"
         onLocaleChange={(nextLocale) => {
           persistProgress(0)
           setProgress(0)
@@ -224,7 +220,12 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
         }}
       />
       <section ref={stageRef} className="stage" aria-label={`${language.label} font morph`}>
-        <div className="endpoint-row">
+        <div
+          className="endpoint-row"
+          style={language.profile === 'tamil'
+            ? { '--reference-opacity': Math.abs(progress - 0.5) - 0.3 } as CSSProperties
+            : undefined}
+        >
           <span ref={sourceStackRef} className="endpoint-stack source-endpoint">
             <span
               ref={sourceRef}
@@ -276,12 +277,13 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
       <div className="progress-control">
         <div className="progress-label">
           <label htmlFor="progress">Progress</label>
-          <output key={ready ? 'ready' : 'loading'} htmlFor="progress">
+          <output htmlFor="progress">
             {Math.round(progress * 100)}%
           </output>
         </div>
         <input
           id="progress"
+          style={{ '--track': track, '--thumb': sliderColor(progress) } as CSSProperties}
           type="range"
           min="0"
           max="1000"
@@ -298,13 +300,6 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
       <p className="status" role="status">
         {error}
       </p>
-      <Link
-        className="demo-switch-link"
-        to="/$language/view/$style"
-        params={{ language: language.code, style: 'sans' }}
-      >
-        See the view transition demo
-      </Link>
     </main>
   )
 }

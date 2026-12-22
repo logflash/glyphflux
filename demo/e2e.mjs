@@ -876,6 +876,18 @@ try {
   await page.locator('#view-locale').selectOption('es')
   await page.waitForURL('**/es/view/sans')
   assert.equal(await page.locator('#view-locale').inputValue(), 'es')
+  // The Finnish sample ends in a single fi glyph in both prepared runs.
+  await page.locator('#view-locale').selectOption('fi')
+  await page.waitForURL('**/fi/view/sans')
+  for (const role of ['sans', 'serif']) {
+    await page.waitForSelector('.view-heading.' + role + '[data-demo-ink-centered]')
+    const heading = page.locator('.view-heading')
+    assert.equal(await heading.textContent(), samples.fi.text)
+    assert.equal(await heading.evaluate((el) => getComputedStyle(el).fontVariantLigatures), 'normal')
+    await page.locator('.view-demo-action button').click()
+    await page.waitForURL('**/fi/view/' + (role === 'sans' ? 'serif' : 'sans'))
+    await page.waitForFunction(() => !document.querySelector('[data-font-morph-renderer]'))
+  }
   await page.locator('#view-locale').selectOption('en')
   await page.waitForURL('**/en/view/sans')
   const desktopSourceHeading = await page.locator('.view-heading').boundingBox()
@@ -899,6 +911,23 @@ try {
   await page.waitForSelector('[data-font-morph-renderer="sdf"]')
   await page.waitForFunction(() => !document.querySelector('[data-font-morph-renderer]'))
   assert.equal(await page.locator('[data-view-demo]').getAttribute('data-view-demo'), 'sans')
+
+  // History traversal must use the same renderer as the action button, even
+  // when the next traversal arrives during a morph.
+  for (const direction of ['back', 'forward']) {
+    const role = direction === 'back' ? 'serif' : 'sans'
+    if (direction === 'back') await page.goBack()
+    else await page.goForward()
+    await page.waitForSelector('[data-view-demo="' + role + '"]')
+    await page.waitForSelector('[data-font-morph-renderer="sdf"]', { timeout: 3000 })
+    await page.waitForFunction(() => !document.querySelector('[data-font-morph-renderer]'))
+  }
+  await page.goBack()
+  await page.waitForSelector('[data-font-morph-renderer="sdf"]', { timeout: 3000 })
+  await page.goForward()
+  await page.waitForSelector('[data-view-demo="sans"]')
+  await page.waitForFunction(() => !document.documentElement.hasAttribute('data-font-morph-active'))
+  assert.equal(await page.locator('.view-heading.sans').isVisible(), true)
 
   assert.deepEqual(errors, [])
   console.log(`Glyphflux demo checks passed for all ${catalog.languages.length} languages`)
@@ -1300,6 +1329,35 @@ try {
   assertStableShell(reverse.shell, 'mobile serif-to-sans transition')
   assertWeightPreservingHandoff(reverse.compositing, 'mobile serif-to-sans transition')
   assertContinuousSettlement(reverse.settlement, 'mobile serif-to-sans transition')
+  const directHistoryLength = await mobilePage.evaluate(() => history.length)
+  await mobilePage.locator('.theme-toggle').click()
+  assert.equal(await mobilePage.evaluate(() => history.length), directHistoryLength)
+  const theme = await mobilePage.locator('html').getAttribute('data-theme')
+  await mobilePage.locator('.eyebrow').click()
+  await mobilePage.waitForURL('**/en')
+  await mobilePage.waitForSelector('[data-demo-status="ready"]')
+  assert.equal(await mobilePage.locator('#progress').inputValue(), '500')
+  assert.equal(await mobilePage.locator('html').getAttribute('data-theme'), theme)
+
+  // A missing raster cache must never put the slider back at its SSR default.
+  await mobilePage.addInitScript(() => {
+    localStorage.removeItem('glyphflux:refresh-frame')
+    window.progressFrames = []
+    const sample = () => {
+      const input = document.querySelector('#progress')
+      if (input) window.progressFrames.push(input.value)
+      if (!document.querySelector('[data-demo-status="ready"]')) requestAnimationFrame(sample)
+    }
+    requestAnimationFrame(sample)
+  })
+  for (const value of ['0', '1000', '790']) {
+    await mobilePage.locator('#progress').fill(value)
+    await mobilePage.reload({ waitUntil: 'domcontentloaded' })
+    await mobilePage.waitForSelector('[data-demo-status="ready"]')
+    const frames = await mobilePage.evaluate(() => window.progressFrames)
+    assert.deepEqual([...new Set(frames)], [value], 'every refresh frame must retain progress')
+    assert.equal(await mobilePage.locator('output').textContent(), Number(value) / 10 + '%')
+  }
   assert.deepEqual(errors, [])
   await mobile.close()
 
@@ -1389,6 +1447,45 @@ try {
   assertContinuousSettlement(desktopReverse.settlement, 'desktop serif-to-sans transition')
   assert.deepEqual(errors, [])
   await wide.close()
+
+  const visit = await browser.newPage({ colorScheme: 'light' })
+  visit.on('pageerror', (error) => errors.push(error.message))
+  // Reload between the inline handoff and React startup. The theme must
+  // survive even though the fragment is already gone and no preference exists.
+  const holdScripts = (route) => route.abort()
+  await visit.route('**/*.js', holdScripts)
+  await visit.goto(`http://127.0.0.1:${address.port}/ja#theme=dark`)
+  assert.equal(new URL(visit.url()).hash, '')
+  assert.equal(await visit.locator('html').getAttribute('data-theme'), 'dark')
+  await visit.unroute('**/*.js', holdScripts)
+  await visit.reload()
+  await visit.waitForSelector('[data-demo-status="ready"]')
+  const visitTheme = () => visit.locator('html').getAttribute('data-theme')
+  const historyLength = () => visit.evaluate(() => history.length)
+  const toggle = visit.locator('.theme-toggle')
+  assert.equal(new URL(visit.url()).hash, '')
+  assert.equal(await visitTheme(), 'dark')
+  const initialLength = await historyLength()
+  await toggle.click()
+  assert.equal(await historyLength(), initialLength + 1)
+  await visit.locator('.demo-switch-link').click()
+  await visit.waitForSelector('.view-heading[data-demo-ink-centered]')
+  await visit.locator('select').selectOption('es')
+  await visit.waitForURL('**/es/view/sans')
+  await toggle.click()
+  await toggle.click()
+  assert.equal(await historyLength(), initialLength + 3)
+  await visit.goBack()
+  await visit.waitForURL('**/ja/view/sans')
+  await visit.goBack()
+  await visit.waitForURL('**/ja')
+  assert.equal(await visitTheme(), 'light')
+  await visit.goBack()
+  assert.equal(await visitTheme(), 'dark')
+  await visit.goForward()
+  assert.equal(await visitTheme(), 'light')
+  assert.deepEqual(errors, [])
+  await visit.close()
 } finally {
   await close()
   await new Promise((resolveClose, reject) =>

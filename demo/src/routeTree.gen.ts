@@ -9,18 +9,18 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as LanguageRouteImport } from './routes/$language'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as LanguageRouteImport } from './routes/$language'
 import { Route as LanguageViewStyleRouteImport } from './routes/$language_.view.$style'
 
-const LanguageRoute = LanguageRouteImport.update({
-  id: '/$language',
-  path: '/$language',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LanguageRoute = LanguageRouteImport.update({
+  id: '/$language',
+  path: '/$language',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LanguageViewStyleRoute = LanguageViewStyleRouteImport.update({
@@ -61,18 +61,18 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/$language': {
-      id: '/$language'
-      path: '/$language'
-      fullPath: '/$language'
-      preLoaderRoute: typeof LanguageRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/': {
       id: '/'
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/$language': {
+      id: '/$language'
+      path: '/$language'
+      fullPath: '/$language'
+      preLoaderRoute: typeof LanguageRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/$language_/view/$style': {

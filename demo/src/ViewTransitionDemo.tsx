@@ -1,5 +1,5 @@
-import { Link } from '@tanstack/react-router'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useRouter } from '@tanstack/react-router'
 import { beginFontMorph, prepareFontMorph } from '../../src'
 import { configureDemoGlyphflux } from './configureGlyphflux'
 import { languageFor, profileFor, profileStyle } from './catalog'
@@ -8,16 +8,6 @@ import { persistViewRefreshFrame } from './refreshFrame'
 import { useInkCentering } from './useInkCentering'
 
 const transitionKey = 'glyphflux-route-heading'
-const routeCopy = {
-  sans: {
-    heading: 'One string, ready to morph.',
-    body: 'Glyph correspondence is precomputed at build time, then served as compact data that browsers reconstruct with little runtime overhead.',
-  },
-  serif: {
-    heading: 'One morph, smoothly executed.',
-    body: 'Position, scale, color, and glyph structure morph together while the surrounding route updates.',
-  },
-} as const
 
 interface ViewTransitionDemoProps {
   locale: string
@@ -38,6 +28,7 @@ export function ViewTransitionDemo({
   const headingPositionRef = useRef<HTMLDivElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const nextRole = fontRole === 'sans' ? 'serif' : 'sans'
+  const router = useRouter()
 
   useInkCentering(
     headingRef,
@@ -49,6 +40,15 @@ export function ViewTransitionDemo({
   useLayoutEffect(() => {
     configureDemoGlyphflux()
   }, [])
+
+  // Capture the outgoing heading before React replaces it on browser traversal.
+  // A second traversal during playback reverses the same Glyphflux animation.
+  useLayoutEffect(() => {
+    return router.history.subscribe(({ location, action }) => {
+      if (action.type === 'PUSH' || action.type === 'REPLACE') return
+      if (location.pathname === `/${locale}/view/${nextRole}`) beginFontMorph(transitionKey)
+    })
+  }, [router, locale, nextRole])
 
   useEffect(() => {
     setMoving(false)
@@ -70,7 +70,9 @@ export function ViewTransitionDemo({
   const navigate = async () => {
     if (moving) return
     setMoving(true)
+    const heading = headingRef.current
     await prepareFontMorph(transitionKey)
+    if (!heading || headingRef.current !== heading) return
     beginFontMorph(transitionKey)
     onNavigate(nextRole)
   }
@@ -84,8 +86,7 @@ export function ViewTransitionDemo({
     >
       <DemoHeader
         locale={language.code}
-        title="View transition"
-        selectId="view-locale"
+        mode="view"
         onLocaleChange={onLocaleChange}
       />
       <section className="view-demo-scene">
@@ -101,31 +102,12 @@ export function ViewTransitionDemo({
             {language.text}
           </h1>
         </div>
-        <div className="view-demo-copy-stack">
-          {(['sans', 'serif'] as const).map((role) => (
-            <div
-              key={role}
-              className={`view-demo-copy${role === fontRole ? ' active' : ''}`}
-              aria-hidden={role !== fontRole}
-            >
-              <h2>{routeCopy[role].heading}</h2>
-              <p>{routeCopy[role].body}</p>
-            </div>
-          ))}
-        </div>
         <div className="view-demo-action">
           <button type="button" disabled={moving} onClick={() => void navigate()}>
             Morph to {nextRole === 'serif' ? profile.targetLabel : profile.sourceLabel}
           </button>
         </div>
       </section>
-      <Link
-        className="demo-switch-link"
-        to="/$language"
-        params={{ language: language.code }}
-      >
-        See the controlled transition demo
-      </Link>
     </main>
   )
 }

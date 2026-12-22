@@ -12,7 +12,15 @@ function centerVisibleInk(
   const context = text.ownerDocument.createElement('canvas').getContext('2d')
   if (!context) return
   applyComputedCanvasTextStyle(context, style)
-  const metrics = context.measureText(text.textContent ?? '')
+  // Cap each specimen in container units before centering its ink. The same
+  // number of characters can occupy very different widths across scripts.
+  const content = text.textContent ?? ''
+  const widthInEm = context.measureText(content).width / parseFloat(style.fontSize)
+  if (widthInEm > 0) {
+    shifted.style.setProperty('--word-width', String(widthInEm))
+    applyComputedCanvasTextStyle(context, style)
+  }
+  const metrics = context.measureText(content)
 
   const marker = text.ownerDocument.createElement('i')
   marker.setAttribute('aria-hidden', 'true')
@@ -22,13 +30,14 @@ function centerVisibleInk(
   const baseline = marker.getBoundingClientRect().top
   marker.remove()
 
-  const currentCenter =
-    baseline + (metrics.actualBoundingBoxDescent - metrics.actualBoundingBoxAscent) / 2
+  const inkOffset = (metrics.actualBoundingBoxDescent - metrics.actualBoundingBoxAscent) / 2
   const bounds = container.getBoundingClientRect()
   const desiredCenter = bounds.top + bounds.height / 2
   const currentOffset =
     Number.parseFloat(getComputedStyle(shifted).getPropertyValue('--demo-ink-offset')) || 0
-  const nextOffset = currentOffset + desiredCenter - currentCenter
+  // Align the DOM baseline to a CSS pixel so native text and the canvas
+  // do not round a fractional baseline in opposite directions at handoff.
+  const nextOffset = currentOffset + Math.round(desiredCenter - inkOffset) - baseline
   if (!Number.isFinite(nextOffset)) return
   shifted.dataset.demoInkOffset = String(nextOffset)
   shifted.style.setProperty('--demo-ink-offset', `${nextOffset}px`)

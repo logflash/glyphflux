@@ -37,12 +37,14 @@ function ViewTransitionRoute() {
       fontRole={params.style as 'sans' | 'serif'}
       onNavigate={(fontRole) =>
         void navigate({
+          state: true,
           to: '/$language/view/$style',
           params: { language: params.language, style: fontRole },
         })
       }
       onLocaleChange={(language) =>
         void navigate({
+          state: true,
           to: '/$language/view/$style',
           params: { language, style: params.style },
         })

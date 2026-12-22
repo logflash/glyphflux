@@ -22,7 +22,7 @@ function ControlledDemoRoute() {
     <SdfApp
       initialLocale={language}
       onLocaleChange={(nextLanguage) =>
-        void navigate({ to: '/$language', params: { language: nextLanguage } })
+        void navigate({ state: true, to: '/$language', params: { language: nextLanguage } })
       }
     />
   )

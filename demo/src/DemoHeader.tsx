@@ -1,43 +1,107 @@
+import { Link } from '@tanstack/react-router'
+import { persistProgress, resetEvent } from './progress'
+import { useThemeToggle } from './theme'
+import { useTripleTap } from './useTripleTap'
 import { languages } from './catalog'
 import glyphfluxLogoUrl from '../../assets/glyphflux-logo.svg?url'
 
+const repository = 'https://github.com/logflash/glyphflux'
+
 interface DemoHeaderProps {
   locale: string
-  title: string
-  selectId: string
+  mode: 'controlled' | 'view'
   onLocaleChange: (locale: string) => void
 }
 
-export function DemoHeader({ locale, title, selectId, onLocaleChange }: DemoHeaderProps) {
+export function Copyright() {
+  const shortcut = useTripleTap(repository)
+  return (
+    <footer>
+      <small {...shortcut}>© 2026 Ian Henriques</small>
+    </footer>
+  )
+}
+
+export function ProjectInfo() {
+  const toggleTheme = useThemeToggle()
+  const shortcut = useTripleTap(glyphfluxLogoUrl)
+  return (
+    <aside className="project">
+      <div className="identity">
+        <img {...shortcut} draggable={false} src={glyphfluxLogoUrl} alt="" width="76" height="76" />
+        <Link
+          state={true}
+          className="identity-link"
+          to="/$language"
+          params={{ language: 'en' }}
+          onClick={(event) => {
+            if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+            persistProgress(0.5)
+            window.dispatchEvent(new Event(resetEvent))
+          }}
+        >
+          <span className="eyebrow">Glyphflux</span>
+          <p>@logflash</p>
+        </Link>
+      </div>
+      <nav aria-label="Project links">
+        <a href={repository}>GitHub</a>
+        <a href="https://www.npmjs.com/package/glyphflux">npm</a>
+      </nav>
+      <div className="side-footer">
+        <Copyright />
+        <button
+          type="button"
+          className="theme-toggle"
+          aria-label="Toggle theme"
+          title="Toggle theme"
+          onClick={toggleTheme}
+        >
+          <span aria-hidden="true" className="sun">☀</span>
+          <span aria-hidden="true" className="moon">☾</span>
+        </button>
+      </div>
+    </aside>
+  )
+}
+
+export function DemoHeader({ locale, mode, onLocaleChange }: DemoHeaderProps) {
+  const controlled = mode === 'controlled'
+  const selectId = controlled ? 'locale' : 'view-locale'
   return (
     <header className="demo-header">
-      <div>
-        <div className="eyebrow-row">
-          <a
-            className="brand-link"
-            href="https://github.com/logflash/glyphflux"
-            target="_blank"
-            rel="noreferrer"
+      <nav className="modes" aria-label="Demo mode">
+        {controlled ? (
+          <h1 aria-current="page">Controlled transition</h1>
+        ) : (
+          <Link
+            state={true}
+            className="demo-switch-link"
+            to="/$language"
+            params={{ language: locale }}
+            aria-label="See the controlled transition demo"
           >
-            <img
-              className="glyphflux-logo"
-              src={glyphfluxLogoUrl}
-              alt=""
-              width="20"
-              height="20"
-            />
-            <span className="eyebrow">Glyphflux</span>
-            <svg className="github-icon" aria-hidden="true" viewBox="0 0 24 24">
-              <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3.28-.36 6.72-1.61 6.72-7.25A5.65 5.65 0 0 0 19.22 3.3 5.4 5.4 0 0 0 19.08 1S17.9.65 15 2.48a13.38 13.38 0 0 0-7 0C5.1.65 3.92 1 3.92 1a5.4 5.4 0 0 0-.14 2.3 5.65 5.65 0 0 0-1.5 3.95c0 5.63 3.44 6.88 6.72 7.25A4.8 4.8 0 0 0 9 18v4" />
-              <path d="M9 18c-4.51 2-5-2-7-2" />
-            </svg>
-          </a>
-        </div>
-        <h1>{title}</h1>
-      </div>
+            Controlled transition
+          </Link>
+        )}
+        {controlled ? (
+          <Link
+            state={true}
+            className="demo-switch-link"
+            to="/$language/view/$style"
+            params={{ language: locale, style: 'sans' }}
+            aria-label="See the view transition demo"
+          >
+            View transition
+          </Link>
+        ) : (
+          <h1 aria-current="page">View transition</h1>
+        )}
+      </nav>
       <label className="locale-control" htmlFor={selectId}>
         <span>Language</span>
         <select
+          aria-label="Language"
           id={selectId}
           value={locale}
           onChange={(event) => onLocaleChange(event.target.value)}

@@ -1,11 +1,33 @@
+import { progressStorageKey } from './progress'
 import { applyComputedCanvasTextStyle } from './canvasText'
 import type { FontMorphProgressController } from '../../src'
+
+const metricsKey = 'glyphflux:endpoint-metrics'
+
+// Both endpoints share the same geometry at every slider position.
+export function rememberEndpointMetrics(source: HTMLElement, target: HTMLElement) {
+  const read = (element: HTMLElement) => [
+    parseFloat(element.style.getPropertyValue('--word-width')),
+    parseFloat(element.style.getPropertyValue('--demo-ink-offset')),
+  ]
+  try {
+    sessionStorage.setItem(metricsKey, JSON.stringify({
+      path: location.pathname,
+      width: innerWidth,
+      height: innerHeight,
+      source: read(source),
+      target: read(target),
+    }))
+  } catch {
+    // Measurement still runs normally when storage is unavailable.
+  }
+}
 
 const refreshFrameStorageKey = 'glyphflux:refresh-frame'
 
 interface RefreshFrameBase {
-  version: 2
   path: string
+  theme?: string
   viewportWidth: number
   pixelRatio: number
   image: string
@@ -16,12 +38,14 @@ interface RefreshFrameBase {
 }
 
 interface ControlledRefreshFrame extends RefreshFrameBase {
+  version: 2
   kind: 'controlled'
   locale: string
   progress: number
 }
 
 interface ViewRefreshFrame extends RefreshFrameBase {
+  version: 3
   kind: 'view'
 }
 
@@ -37,6 +61,7 @@ function writeRefreshFrame(frame: RefreshFrame) {
 
 function frameIdentity() {
   return {
+    theme: document.documentElement.dataset.theme,
     viewportWidth: window.innerWidth,
     pixelRatio: window.devicePixelRatio,
   }
@@ -138,6 +163,7 @@ export function persistControlledRefreshFrame(
   progress: number,
   controller: FontMorphProgressController | null,
 ) {
+  if (progress === 0 || progress === 1) return
   const renderer = document.querySelector<HTMLCanvasElement>('canvas[data-font-morph-sdf]')
   const stage = document.querySelector<HTMLElement>('.stage')
   const source = document.querySelector<HTMLElement>('.source-endpoint .endpoint')
@@ -218,15 +244,14 @@ export function persistViewRefreshFrame(heading: HTMLElement | null) {
   drawText(snapshot.context, heading, headingBounds)
 
   writeRefreshFrame({
-    version: 2,
+    version: 3,
     kind: 'view',
     path: window.location.pathname,
     ...frameIdentity(),
     ...snapshotAnchor(snapshot.canvas, headingBounds),
     anchorLeft: (headingBounds.left - positionBounds.left) / positionBounds.width,
-    anchorTop: (headingBounds.top - positionBounds.top) / positionBounds.height,
+    anchorTop: headingBounds.top - positionBounds.top - positionBounds.height / 2,
     anchorWidth: headingBounds.width / positionBounds.width,
-    anchorHeight: headingBounds.height / positionBounds.height,
   })
 }
 
@@ -237,13 +262,73 @@ const restoredProperties = [
   '--demo-refresh-width',
   '--demo-refresh-height',
   '--demo-refresh-progress-label',
+  '--demo-refresh-color',
+  '--source-width',
+  '--source-offset',
+  '--target-width',
+  '--target-offset',
 ]
 
 export function clearRestoredRefreshFrame(kind: RefreshFrame['kind']) {
   const root = document.documentElement
-  if (root.dataset.demoRefreshFrame !== kind) return
+  if (kind === 'controlled') {
+    delete root.dataset.demoRestoringProgress
+    delete root.dataset.demoNativeEndpoint
+    delete root.dataset.demoMeasured
+  }
+  if (kind === 'view' && root.dataset.demoRefreshFrame !== kind) return
   delete root.dataset.demoRefreshFrame
   for (const property of restoredProperties) root.style.removeProperty(property)
 }
 
-export const refreshFrameBootstrap = `(()=>{try{const key='${refreshFrameStorageKey}';const frame=JSON.parse(localStorage.getItem(key)||'null');if(!frame||frame.version!==2||frame.path!==location.pathname||Math.abs(frame.viewportWidth-innerWidth)>1||frame.pixelRatio!==devicePixelRatio)return;const root=document.documentElement;const set=(name,value)=>root.style.setProperty(name,String(value));let anchor;if(frame.kind==='controlled'){const main=document.querySelector('main.demo');anchor=document.querySelector('.stage');if(!main||main.dataset.locale!==frame.locale||!anchor)return;set('--demo-refresh-progress-label',\`"\${Math.round(frame.progress*100)}%"\`);const input=document.querySelector('#progress');if(input)input.value=String(Math.round(frame.progress*1000))}else{anchor=document.querySelector('.view-heading-position');if(!document.querySelector('main.view-demo')||!anchor)return}const bounds=anchor.getBoundingClientRect();const left=frame.kind==='controlled'?bounds.left:bounds.left+frame.anchorLeft*bounds.width;const top=frame.kind==='controlled'?bounds.top:bounds.top+frame.anchorTop*bounds.height;const width=frame.kind==='controlled'?bounds.width:frame.anchorWidth*bounds.width;const height=frame.kind==='controlled'?bounds.height:frame.anchorHeight*bounds.height;root.dataset.demoRefreshFrame=frame.kind;set('--demo-refresh-image',\`url("\${frame.image}")\`);set('--demo-refresh-left',\`\${left}px\`);set('--demo-refresh-top',\`\${top}px\`);set('--demo-refresh-width',\`\${width}px\`);set('--demo-refresh-height',\`\${height}px\`)}catch{}})()`
+// Restore the controls independently of the optional raster snapshot. Its
+// viewport or theme can be stale even though the saved progress is current.
+export const refreshFrameBootstrap = `(() => {
+  try {
+    const root = document.documentElement
+    const set = (name, value) => root.style.setProperty(name, value)
+    const input = document.querySelector('#progress')
+    const progress = parseFloat(localStorage.getItem('${progressStorageKey}'))
+    if (input && progress >= 0 && progress <= 1) {
+      input.value = Math.round(progress * 1000)
+      root.dataset.demoRestoringProgress = ''
+      set('--demo-refresh-progress-label', '"' + Math.round(progress * 100) + '%"')
+      const mix = progress ** 3 * (progress * (progress * 6 - 15) + 10)
+      set('--demo-refresh-color', 'color-mix(in srgb, var(--link), var(--ochre) ' + mix * 100 + '%)')
+      if (progress === 0 || progress === 1) {
+        root.dataset.demoNativeEndpoint = progress === 0 ? 'source' : 'target'
+        const metrics = JSON.parse(sessionStorage.getItem('${metricsKey}') || 'null')
+        if (metrics && metrics.path === location.pathname && metrics.width === innerWidth &&
+            metrics.height === innerHeight) {
+          for (const role of ['source', 'target']) {
+            const [width, offset] = metrics[role]
+            if (!(width > 0) || !Number.isFinite(offset)) return
+            set('--' + role + '-width', width)
+            set('--' + role + '-offset', offset + 'px')
+          }
+          root.dataset.demoMeasured = ''
+        }
+        return
+      }
+    }
+    const frame = JSON.parse(localStorage.getItem('${refreshFrameStorageKey}') || 'null')
+    if (!frame || frame.path !== location.pathname || frame.theme !== root.dataset.theme ||
+        Math.abs(frame.viewportWidth - innerWidth) > 1 || frame.pixelRatio !== devicePixelRatio) return
+    const controlled = frame.kind === 'controlled'
+    if (controlled) {
+      if (frame.version !== 2 || !input || frame.locale !== document.querySelector('main.demo')?.dataset.locale ||
+          frame.progress !== (Number.isFinite(progress) ? progress : 0.5)) return
+    } else if (frame.kind !== 'view' || frame.version !== 3) return
+    const anchor = document.querySelector(controlled ? '.stage' : '.view-heading-position')
+    if (!anchor) return
+    const bounds = anchor.getBoundingClientRect()
+    const left = controlled ? bounds.left : bounds.left + frame.anchorLeft * bounds.width
+    const top = controlled ? bounds.top : bounds.top + bounds.height / 2 + frame.anchorTop
+    root.dataset.demoRefreshFrame = frame.kind
+    set('--demo-refresh-image', 'url("' + frame.image + '")')
+    set('--demo-refresh-left', (left + scrollX) + 'px')
+    set('--demo-refresh-top', (top + scrollY) + 'px')
+    set('--demo-refresh-width', (controlled ? bounds.width : frame.anchorWidth * bounds.width) + 'px')
+    set('--demo-refresh-height', (controlled ? bounds.height : frame.anchorHeight) + 'px')
+  } catch {}
+})()`
