@@ -5,6 +5,7 @@ import type { Font, PathCommand, RenderOptions } from 'opentype.js'
 import type { FontMorphCompiledRun } from './contracts/font'
 import type { FontMorphSdfGlyphPair, FontMorphSerializedSdfGlyphPair } from './contracts/sdf'
 import { fontMorphSdfCoverageRamp, renderFontMorphSdfAlphaFrame } from './sdf-runtime'
+import { adjustedAlpha, coverageMasks, edgeGain } from './coverage'
 import { decodeBase64 } from './base64'
 import {
   DEFAULT_FONT_MORPH_DURATION_MS,
@@ -344,7 +345,14 @@ interface PreparedSdfMorph {
 
 interface SdfRasterAlignment {
   signature: string
-  verticalOffset: number
+  baseline: number
+  gain: number
+  coverage?: {
+    add: HTMLCanvasElement
+    remove: HTMLCanvasElement
+    left: number
+    top: number
+  }
 }
 
 type RenderedMorph = PreparedMorph | PreparedSdfMorph
@@ -413,7 +421,7 @@ const browserBaselineCache = new WeakMap<
   { signature: string; baselineToHeight: number }
 >()
 const syntheticBaselineCache = new WeakMap<Document, Map<string, number>>()
-let sdfRasterAlignmentCache = new WeakMap<Document, Map<string, number>>()
+let sdfRasterAlignmentCache = new WeakMap<Document, Map<string, SdfRasterAlignment>>()
 const endpointVisibilityLocks = new WeakMap<HTMLElement, EndpointVisibilityLock>()
 
 export const FONT_MORPH_RECORD_EVENT = 'font-morph:record'
@@ -2798,8 +2806,7 @@ function applyEndpointCanvasTextStyle(
   context.wordSpacing = `${(style.wordSpacingEm ?? 0) * size}px`
 }
 
-function alphaRowProjection(context: CanvasRenderingContext2D, width: number, height: number) {
-  const pixels = context.getImageData(0, 0, width, height).data
+function alphaRowProjection({ data: pixels, width, height }: ImageData) {
   const projection = new Float64Array(height)
   for (let index = 0; index < pixels.length / 4; index += 1) {
     projection[Math.floor(index / width)] += pixels[index * 4 + 3]
@@ -2885,18 +2892,19 @@ function sdfRasterAlignment(
   side: 'source' | 'target',
   frame: CaptureFrame,
   ratio: number,
-  baselineCorrection: number,
-) {
+): SdfRasterAlignment {
   const signature = JSON.stringify({
     side,
     text: endpoint.text,
     rect: endpoint.rect,
     style: endpoint.style,
+    instance: endpoint.outlineInstance,
+    fonts: prepared.layer.ownerDocument.fonts?.status,
     frame,
     ratio,
   })
   const cached = prepared.rasterAlignments[side]
-  if (cached?.signature === signature) return cached.verticalOffset
+  if (cached?.signature === signature) return cached
 
   const ownerDocument = prepared.layer.ownerDocument
   let documentCache = sdfRasterAlignmentCache.get(ownerDocument)
@@ -2905,10 +2913,11 @@ function sdfRasterAlignment(
     sdfRasterAlignmentCache.set(ownerDocument, documentCache)
   }
   const shared = documentCache.get(signature)
-  if (shared !== undefined) {
-    prepared.rasterAlignments[side] = { signature, verticalOffset: shared }
+  if (shared) {
+    prepared.rasterAlignments[side] = shared
     return shared
   }
+  const baselineCorrection = sdfBaselineCorrection(endpoint, run, prepared.data.glyphs, side)
   const screenFontSize =
     (fontSize(endpoint) * frame.screen.height) / endpoint.frame.logicalHeight
   const endpointLeft = endpoint.rect.left * frame.screen.width
@@ -2932,11 +2941,13 @@ function sdfRasterAlignment(
   const nativeContext = nativeMask.getContext('2d')
   const sdfMask = createMask()
   const sdfContext = sdfMask.getContext('2d')
-  if (!nativeContext || !sdfContext) return 0
+  if (!nativeContext || !sdfContext) return { signature, baseline: baselineCorrection, gain: 0 }
 
   nativeContext.setTransform(ratio, 0, 0, ratio, 0, 0)
   applyEndpointCanvasTextStyle(nativeContext, endpoint, screenFontSize)
-  nativeContext.fillStyle = '#000'
+  // Text rasterizers can change edge coverage with foreground luminance.
+  const { red, green, blue } = endpoint.style.color
+  nativeContext.fillStyle = `rgb(${red} ${green} ${blue})`
   const nativeStart =
     endpoint.style.direction === 'rtl' ? endpointLeft + endpointWidth : endpointLeft
   nativeContext.fillText(
@@ -2948,58 +2959,136 @@ function sdfRasterAlignment(
   sdfContext.setTransform(ratio, 0, 0, ratio, 0, 0)
   sdfContext.imageSmoothingEnabled = true
   const glyphCanvases = new Map<string, HTMLCanvasElement>()
-  for (let index = 0; index < run.glyphs.length; index += 1) {
-    const glyph = run.glyphs[index]
-    const glyphKey = glyph.key ?? glyph.unicode
-    const compiled = prepared.data.glyphs[glyphKey] ?? prepared.data.glyphs[glyph.unicode]
-    if (!compiled) continue
-    const box = sdfGlyphBox(
-      endpoint,
-      run,
-      glyph,
-      compiled[side],
-      index,
-      baselineCorrection,
-    )
-    let glyphCanvas = glyphCanvases.get(glyphKey)
-    if (!glyphCanvas) {
-      const alpha = renderFontMorphSdfAlphaFrame(compiled, side === 'source' ? 0 : 1, undefined, {
-        coverageRamp: fontMorphSdfCoverageRamp(
-          compiled,
-          box.width * frame.screen.width,
-          box.height * frame.screen.height,
-          ratio,
-        ),
-      })
-      glyphCanvas = ownerDocument.createElement('canvas')
-      glyphCanvas.width = compiled.size
-      glyphCanvas.height = compiled.size
-      const glyphContext = glyphCanvas.getContext('2d')
-      if (!glyphContext) continue
-      const image = glyphContext.createImageData(compiled.size, compiled.size)
-      for (let pixel = 0; pixel < alpha.length; pixel += 1) {
-        image.data[pixel * 4 + 3] = alpha[pixel]
+  const glyphMasks = new Map<CanvasRenderingContext2D, ImageData>()
+  const drawRun = (baseline: number) => {
+    sdfContext.clearRect(0, 0, pixelWidth / ratio, pixelHeight / ratio)
+    for (let index = 0; index < run.glyphs.length; index += 1) {
+      const glyph = run.glyphs[index]
+      const glyphKey = glyph.key ?? glyph.unicode
+      const compiled = prepared.data.glyphs[glyphKey] ?? prepared.data.glyphs[glyph.unicode]
+      if (!compiled) continue
+      const box = sdfGlyphBox(
+        endpoint,
+        run,
+        glyph,
+        compiled[side],
+        index,
+        baseline,
+      )
+      let glyphCanvas = glyphCanvases.get(glyphKey)
+      if (!glyphCanvas) {
+        const alpha = renderFontMorphSdfAlphaFrame(compiled, side === 'source' ? 0 : 1, undefined, {
+          coverageRamp: fontMorphSdfCoverageRamp(
+            compiled,
+            box.width * frame.screen.width,
+            box.height * frame.screen.height,
+            ratio,
+          ),
+        })
+        glyphCanvas = ownerDocument.createElement('canvas')
+        glyphCanvas.width = compiled.size
+        glyphCanvas.height = compiled.size
+        const glyphContext = glyphCanvas.getContext('2d')
+        if (!glyphContext) continue
+        const image = glyphContext.createImageData(compiled.size, compiled.size)
+        for (let pixel = 0; pixel < alpha.length; pixel += 1) {
+          image.data[pixel * 4 + 3] = alpha[pixel]
+        }
+        glyphContext.putImageData(image, 0, 0)
+        glyphMasks.set(glyphContext, image)
+        glyphCanvases.set(glyphKey, glyphCanvas)
       }
-      glyphContext.putImageData(image, 0, 0)
-      glyphCanvases.set(glyphKey, glyphCanvas)
+      sdfContext.drawImage(
+        glyphCanvas,
+        box.left * frame.screen.width - originLeft,
+        box.top * frame.screen.height - originTop,
+        box.width * frame.screen.width,
+        box.height * frame.screen.height,
+      )
     }
-    sdfContext.drawImage(
-      glyphCanvas,
-      box.left * frame.screen.width - originLeft,
-      box.top * frame.screen.height - originTop,
-      box.width * frame.screen.width,
-      box.height * frame.screen.height,
-    )
   }
+  drawRun(baselineCorrection)
+  const native = nativeContext.getImageData(0, 0, pixelWidth, pixelHeight)
+  let generated = sdfContext.getImageData(0, 0, pixelWidth, pixelHeight)
+  const nativeRows = alphaRowProjection(native)
+  const generatedRows = alphaRowProjection(generated)
+  const verticalOffset = matchedVerticalRasterOffset(nativeRows, generatedRows, ratio)
+  const correctedBaseline = baselineCorrection + verticalOffset / frame.screen.height
+  // Canvas cannot express every CSS variation axis (notably explicit opsz).
+  // Only trust its pixels if the advance matches the measured DOM run.
+  const advance = nativeContext.measureText(endpoint.text).width
+  if (
+    Math.abs(advance - endpointWidth) * ratio > 0.5 ||
+    !nativeRows.some(Boolean) ||
+    !generatedRows.some(Boolean)
+  ) {
+    const alignment = { signature, baseline: correctedBaseline, gain: 0 }
+    prepared.rasterAlignments[side] = alignment
+    return alignment
+  }
+  const gain = edgeGain(native.data, generated.data)
+  // Measure residuals at the same weight and placement as the visible run.
+  if (gain !== 0 || verticalOffset !== 0) {
+    for (const [context, image] of glyphMasks) {
+      for (let i = 3; i < image.data.length; i += 4) {
+        image.data[i] = adjustedAlpha(image.data[i], gain)
+      }
+      context.putImageData(image, 0, 0)
+    }
+    drawRun(correctedBaseline)
+    generated = sdfContext.getImageData(0, 0, pixelWidth, pixelHeight)
+  }
+  coverageMasks(native.data, generated.data, endpoint.style.color)
+  nativeContext.putImageData(native, 0, 0)
+  sdfContext.putImageData(generated, 0, 0)
+  const result: SdfRasterAlignment = {
+    signature,
+    baseline: correctedBaseline,
+    gain,
+    coverage: {
+      add: nativeMask,
+      remove: sdfMask,
+      left: originLeft - endpointLeft,
+      top: originTop - endpointTop,
+    },
+  }
+  prepared.rasterAlignments[side] = result
+  // Retain only a bounded set of small reusable calibration masks.
+  if (pixelWidth * pixelHeight <= 65536) {
+    if (documentCache.size >= 16) documentCache.delete(documentCache.keys().next().value!)
+    documentCache.set(signature, result)
+  }
+  return result
+}
 
-  const verticalOffset = matchedVerticalRasterOffset(
-    alphaRowProjection(nativeContext, pixelWidth, pixelHeight),
-    alphaRowProjection(sdfContext, pixelWidth, pixelHeight),
-    ratio,
-  )
-  prepared.rasterAlignments[side] = { signature, verticalOffset }
-  documentCache.set(signature, verticalOffset)
-  return verticalOffset
+// Keep calibration local to each endpoint. Stop once either the glyph shapes
+// or their placement has moved too far for the measured pixels to correspond.
+const coverageWindow = 0.15
+
+function correctCoverage(
+  context: CanvasRenderingContext2D,
+  calibration: SdfRasterAlignment,
+  endpoint: Rect,
+  current: Rect,
+  frame: CaptureFrame,
+  ratio: number,
+  distance: number,
+) {
+  const masks = calibration.coverage
+  if (!masks || distance >= coverageWindow || endpoint.width <= 0 || endpoint.height <= 0) return
+  const sx = current.width / endpoint.width
+  const sy = current.height / endpoint.height
+  const left = current.left * frame.screen.width + masks.left * sx
+  const top = current.top * frame.screen.height + masks.top * sy
+  const width = (masks.add.width * sx) / ratio
+  const height = (masks.add.height * sy) / ratio
+  context.save()
+  context.globalAlpha = 1 - easedOutlineProgress(distance / coverageWindow)
+  context.globalCompositeOperation = 'destination-out'
+  context.drawImage(masks.remove, left, top, width, height)
+  context.globalCompositeOperation = 'source-over'
+  context.drawImage(masks.add, left, top, width, height)
+  context.restore()
 }
 
 function paintPreparedSdf(
@@ -3034,41 +3123,9 @@ function paintPreparedSdf(
     blue: Math.round(interpolate(source.style.color.blue, target.style.color.blue, colorProgress)),
   }
   const renderedGlyphs = new Set<string>()
-  const sourceBaselineCorrection = sdfBaselineCorrection(
-    source,
-    data.sourceRun,
-    data.glyphs,
-    'source',
-  )
-  const targetBaselineCorrection = sdfBaselineCorrection(
-    target,
-    data.targetRun,
-    data.glyphs,
-    'target',
-  )
-  const sourceRasterOffset = sdfRasterAlignment(
-    prepared,
-    source,
-    data.sourceRun,
-    'source',
-    frame,
-    ratio,
-    sourceBaselineCorrection,
-  )
-  const targetRasterOffset = sdfRasterAlignment(
-    prepared,
-    target,
-    data.targetRun,
-    'target',
-    frame,
-    ratio,
-    targetBaselineCorrection,
-  )
-  const correctedSourceBaseline =
-    sourceBaselineCorrection + sourceRasterOffset / frame.screen.height
-  const correctedTargetBaseline =
-    targetBaselineCorrection + targetRasterOffset / frame.screen.height
-
+  const start = sdfRasterAlignment(prepared, source, data.sourceRun, 'source', frame, ratio)
+  const end = sdfRasterAlignment(prepared, target, data.targetRun, 'target', frame, ratio)
+  const gain = interpolate(start.gain, end.gain, outlineProgress)
   for (let index = 0; index < data.sourceRun.glyphs.length; index += 1) {
     const sourceGlyph = data.sourceRun.glyphs[index]
     const targetGlyph = data.targetRun.glyphs[index]
@@ -3082,7 +3139,7 @@ function paintPreparedSdf(
         sourceGlyph,
         compiled.source,
         index,
-        correctedSourceBaseline,
+        start.baseline,
       ),
       sdfGlyphBox(
         target,
@@ -3090,7 +3147,7 @@ function paintPreparedSdf(
         targetGlyph,
         compiled.target,
         index,
-        correctedTargetBaseline,
+        end.baseline,
       ),
       geometryProgress,
     )
@@ -3126,7 +3183,7 @@ function paintPreparedSdf(
         image.data[pixel * 4] = color.red
         image.data[pixel * 4 + 1] = color.green
         image.data[pixel * 4 + 2] = color.blue
-        image.data[pixel * 4 + 3] = sdfFrame[pixel]
+        image.data[pixel * 4 + 3] = adjustedAlpha(sdfFrame[pixel], gain)
       }
       glyphContext.putImageData(image, 0, 0)
       renderedGlyphs.add(glyphKey)
@@ -3139,6 +3196,11 @@ function paintPreparedSdf(
       box.height * frame.screen.height,
     )
   }
+  const current = interpolateRect(source.rect, target.rect, geometryProgress)
+  const fromStart = Math.max(geometryProgress, outlineProgress)
+  const fromEnd = Math.max(1 - geometryProgress, 1 - outlineProgress)
+  correctCoverage(context, start, source.rect, current, frame, ratio, fromStart)
+  correctCoverage(context, end, target.rect, current, frame, ratio, fromEnd)
   context.globalAlpha = 1
 }
 

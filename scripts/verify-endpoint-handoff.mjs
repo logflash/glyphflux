@@ -44,7 +44,7 @@ const server = createServer(async (request, response) => {
   }
 })
 
-function inkMetrics(buffer) {
+function inkMetrics(buffer, dark = false) {
   const image = PNG.sync.read(buffer)
   let left = image.width
   let top = image.height
@@ -56,15 +56,16 @@ function inkMetrics(buffer) {
   for (let y = 0; y < image.height; y += 1) {
     for (let x = 0; x < image.width; x += 1) {
       const index = (y * image.width + x) * 4
-      const darkness = 255 - Math.max(image.data[index], image.data[index + 1], image.data[index + 2])
-      if (darkness < 24) continue
+      const brightness = Math.max(image.data[index], image.data[index + 1], image.data[index + 2])
+      const contrast = dark ? brightness : 255 - brightness
+      if (contrast < 24) continue
       left = Math.min(left, x)
       top = Math.min(top, y)
       right = Math.max(right, x)
       bottom = Math.max(bottom, y)
-      mass += darkness
-      momentX += x * darkness
-      momentY += y * darkness
+      mass += contrast
+      momentX += x * contrast
+      momentY += y * contrast
     }
   }
   assert(right >= left && bottom >= top && mass > 0, 'captured endpoint must contain visible ink')
@@ -173,15 +174,16 @@ try {
   for (const viewport of [
     { name: 'desktop', width: 1000, height: 720, deviceScaleFactor: 1 },
     { name: 'mobile', width: 390, height: 844, deviceScaleFactor: 3 },
+    { name: 'dark', width: 1000, height: 720, deviceScaleFactor: 1, dark: true },
   ]) {
     const context = await browser.newContext({
       viewport: { width: viewport.width, height: viewport.height },
       deviceScaleFactor: viewport.deviceScaleFactor,
     })
-    for (const locale of representativeLocales) {
+    for (const locale of viewport.dark ? ['en'] : representativeLocales) {
       const language = catalog.languages.find(({ code }) => code === locale)
       assert(language)
-      for (const progress of [0.99, 1]) {
+      for (const progress of viewport.dark ? [] : [0.99, 1]) {
         const page = await context.newPage()
         const { generated, exact } = await controlledEndpointMetrics(page, locale, progress)
         assertVerticalMatch(
@@ -199,6 +201,16 @@ try {
           `http://127.0.0.1:${address.port}/${locale}/view/${sourceRole}`,
           { waitUntil: 'networkidle' },
         )
+        if (viewport.dark) {
+          // Small light type exposes foreground-dependent antialiasing most clearly.
+          await page.addStyleTag({
+            content: [
+              '.view-demo::before { background: black !important }',
+              '.view-heading { color: white !important }',
+              '.view-heading.sans { font-size: 16px !important }',
+            ].join('\n'),
+          })
+        }
         await page.evaluate(() => document.fonts.ready)
         await page.evaluate(() => {
           const nativeRemove = Element.prototype.remove
@@ -245,8 +257,8 @@ try {
           .then(() => page.screenshot({ type: 'png', clip }))
         assertEndpointMatch(
           `${viewport.name}:${locale}:${sourceRole}->${targetRole}`,
-          inkMetrics(generated),
-          inkMetrics(exact),
+          inkMetrics(generated, viewport.dark),
+          inkMetrics(exact, viewport.dark),
         )
         await page.close()
       }
