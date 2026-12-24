@@ -726,7 +726,8 @@ try {
   for (const [i, turn] of turns.slice(1).entries()) {
     assert.equal(turn.segment.to, i % 2)
     assert.ok(turn.segment.from > 0 && turn.segment.from < 1)
-    assert.equal(turn.duration, turns[0].duration * Math.abs(turn.segment.from - turn.segment.to))
+    assert.equal(turn.duration, turns[0].duration, 'spring frequency is independent of outline distance')
+    assert.ok(turn.segment.previousElapsed >= 0 && turn.segment.previousElapsed <= turns[0].duration)
   }
   await page.waitForFunction(() => !document.documentElement.hasAttribute('data-font-morph-active'))
   await page.evaluate(() => window.fontMorphFixture.prepareReplay())
@@ -742,6 +743,40 @@ try {
   const result = await page.evaluate((time) => window.fontMorphFixture.replayAt(time), turnDuration)
   assert.equal(result.destinationVisible, true)
   await page.evaluate(() => window.fontMorphFixture.stopReplay())
+  // A completed path has no momentum. Redirect the next one toward C (same
+  // face as B, different position), then traverse C -> B -> A in quick succession.
+  await page.evaluate(() => {
+    const fixture = window.fontMorphFixture
+    fixture.begin()
+    fixture.show('serif')
+  })
+  await page.waitForFunction(() => !window.fontMorphFixture.events.at(-1).segment)
+  await page.waitForTimeout(260)
+  const chain = await page.evaluate(async () => {
+    const fixture = window.fontMorphFixture
+    const canvas = document.querySelector('canvas.font-morph-layer')
+    for (const step of ['C', 'B', 'A']) {
+      const previous = canvas.toDataURL()
+      fixture.begin()
+      fixture.show(step === 'A' ? 'sans' : 'serif')
+      if (step === 'C') fixture.moveDestination()
+      await Promise.resolve()
+      if (!canvas.isConnected || canvas.toDataURL() !== previous) throw new Error('Reset at ' + step)
+      await new Promise(resolve => setTimeout(resolve, 90))
+    }
+    return fixture.events.slice(-4)
+  })
+  assert.equal(chain[0].segment, undefined)
+  assert.deepEqual(chain.slice(1).map(e => e.segment.to), [1, 1, 0])
+  assert.notEqual(chain[1].target.rect.left, chain[2].target.rect.left)
+  for (const { segment } of chain.slice(1)) {
+    assert.ok(segment.previousElapsed > 0)
+    assert.ok(Number.isFinite(segment.motion.velocity.left))
+  }
+  assert.ok(chain[1].segment.motion.velocity.left > 0)
+  await page.waitForFunction(() => !document.documentElement.hasAttribute('data-font-morph-active'))
+  await page.evaluate(() => window.fontMorphFixture.handoffs())
+  assert.equal(await page.locator('.font-morph-blend-root').count(), 0)
   assert.deepEqual(errors, [])
 
   console.log(`Glyphflux browser checks passed (preparation ${preparation.toFixed(1)}ms)`)

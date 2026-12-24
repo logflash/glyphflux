@@ -939,8 +939,12 @@ try {
   coldPage.on('console', (message) => {
     if (message.type() === 'error') errors.push(message.text())
   })
+  // A fixed network delay can expire before the first sampled frame on busy CI.
+  let releaseFonts
+  const fontGate = new Promise((resolve) => { releaseFonts = resolve })
+  await coldPage.exposeFunction('releaseFonts', releaseFonts)
   await coldPage.route('**/fonts/*.ttf', async (route) => {
-    await new Promise((resolveDelay) => setTimeout(resolveDelay, 200))
+    await fontGate
     await route.continue()
   })
   await coldPage.goto(`http://127.0.0.1:${address.port}/en/view/sans`, {
@@ -982,6 +986,7 @@ try {
               centered,
             },
           })
+          if (frames.length === 1) void window.releaseFonts()
           centeredFrames = centered ? centeredFrames + 1 : 0
           if (centeredFrames >= 5 || frames.length >= 120) resolveFrames(frames)
           else requestAnimationFrame(sample)
@@ -1029,9 +1034,8 @@ try {
   await interruptedPage.getByRole('button', { name: 'Morph to Serif' }).click()
   await interruptedPage.waitForURL('**/en/view/serif')
   await interruptedPage.waitForSelector('[data-font-morph-renderer="sdf"]')
-  // A warm font cache can finish hydration and remove the temporary snapshot
-  // before Playwright samples DOMContentLoaded. Hold font responses so this
-  // assertion deterministically observes the intended pre-font-load state.
+  // Hold font responses so the test sees the restored native heading before
+  // the browser can replace its saved metrics with a new measurement.
   let releaseRefreshFonts
   const refreshFontsHeld = new Promise((resolve) => {
     releaseRefreshFonts = resolve
@@ -1047,12 +1051,14 @@ try {
       role: document.querySelector('[data-view-demo]')?.getAttribute('data-view-demo'),
       headingClass: document.querySelector('.view-heading')?.className,
       snapshot: document.documentElement.dataset.demoRefreshFrame,
+      measured: document.documentElement.hasAttribute('data-demo-view-measured'),
       activeMorph: document.documentElement.hasAttribute('data-font-morph-active'),
     }))
     assert.equal(interruptedRefresh.path, '/en/view/serif')
     assert.equal(interruptedRefresh.role, 'serif')
     assert.match(interruptedRefresh.headingClass, /\bserif\b/)
-    assert.equal(interruptedRefresh.snapshot, 'view')
+    assert.equal(interruptedRefresh.snapshot, undefined)
+    assert.equal(interruptedRefresh.measured, true)
     assert.equal(
       interruptedRefresh.activeMorph,
       false,
@@ -1062,7 +1068,26 @@ try {
     releaseRefreshFonts()
   }
   await interruptedPage.waitForSelector('.view-heading[data-demo-ink-centered]')
-  await interruptedPage.waitForFunction(() => !document.documentElement.dataset.demoRefreshFrame)
+  await interruptedPage.waitForFunction(() => !document.documentElement.hasAttribute('data-demo-view-measured'))
+  // Compare the entire stage so even ink beyond the heading box is included.
+  const viewStage = interruptedPage.locator('.view-heading-position')
+  const liveHeading = await viewStage.screenshot()
+  let releaseScripts
+  const scriptsHeld = new Promise((resolve) => { releaseScripts = resolve })
+  await interruptedPage.route('**/*.js', async (route) => {
+    await scriptsHeld
+    await route.continue()
+  })
+  try {
+    await interruptedPage.reload({ waitUntil: 'commit' })
+    await interruptedPage.waitForSelector('html[data-demo-view-measured] .view-heading')
+    await interruptedPage.evaluate(() => document.fonts.ready)
+    assert(liveHeading.equals(await viewStage.screenshot()),
+      'the native serif heading must refresh without clipping any ink')
+  } finally {
+    releaseScripts()
+  }
+  await interruptedPage.waitForSelector('.view-heading[data-demo-ink-centered]')
   assert.deepEqual(errors, [])
   await interrupted.close()
 
@@ -1085,7 +1110,7 @@ try {
   await persistedPage.waitForSelector('[data-demo-status="ready"]')
   await persistedPage.waitForFunction(() => {
     const stored = JSON.parse(window.localStorage.getItem('glyphflux:refresh-frame') ?? 'null')
-    return stored?.version === 2 && stored.kind === 'controlled'
+    return stored?.version === 4 && stored.kind === 'controlled'
   })
   const persistedCdp = await persisted.newCDPSession(persistedPage)
   await persistedCdp.send('Network.setCacheDisabled', { cacheDisabled: true })
@@ -1221,7 +1246,7 @@ try {
   await mobilePage.locator('#progress').fill('790')
   await mobilePage.waitForFunction(() => {
     const stored = JSON.parse(window.localStorage.getItem('glyphflux:refresh-frame') ?? 'null')
-    return stored?.version === 2 && stored.progress === 0.79
+    return stored?.version === 4 && stored.progress === 0.79
   })
   await mobilePage.setViewportSize({ width: 390, height: 780 })
   await mobilePage.reload({ waitUntil: 'domcontentloaded' })
@@ -1291,6 +1316,8 @@ try {
     viewFooter.y,
     'mobile demo-switch links must retain the same vertical anchor',
   )
+  // Measure a full heading-to-heading traversal from the settled sans position.
+  await mobilePage.waitForFunction(() => !document.documentElement.dataset.modeTransition)
   const mobileSourceHeading = await mobilePage.locator('.view-heading').boundingBox()
   const sourceButton = await mobilePage.getByRole('button', { name: 'Morph to Serif' }).boundingBox()
   const forward = await sampleTransition(mobilePage, 'Morph to Serif')
@@ -1447,6 +1474,215 @@ try {
   assertContinuousSettlement(desktopReverse.settlement, 'desktop serif-to-sans transition')
   assert.deepEqual(errors, [])
   await wide.close()
+
+  const modes = await browser.newPage()
+  modes.on('pageerror', (error) => errors.push(error.message))
+  await modes.goto(`http://127.0.0.1:${address.port}/en`)
+  const switchMode = () => modes.locator('.demo-switch-link').click()
+  const slider = modes.locator('#progress')
+  const settled = async (controlled) => {
+    await modes.waitForSelector(controlled ? '[data-demo-status="ready"]' : '.view-heading')
+    await modes.waitForFunction(() => !document.documentElement.dataset.modeTransition)
+    assert.equal(await modes.locator('.font-morph-blend-root').count(), controlled ? 1 : 0)
+  }
+  await settled(true)
+  for (const value of [0, 500, 730, 1000]) {
+    await slider.fill(String(value))
+    await switchMode()
+    await modes.waitForURL(value > 500 ? '**/view/serif' : '**/view/sans')
+    await modes.waitForFunction((initial) => {
+      const layer = document.querySelector('[data-mode-progress]')
+      return layer && (initial === 0 || initial === 1 || Number(layer.dataset.modeProgress) !== initial)
+    }, value / 1000)
+    const shape = Number(await modes.locator('[data-mode-progress]').getAttribute('data-mode-progress'))
+    if (value === 0 || value === 1000) assert.equal(shape, value / 1000)
+    else if (value === 500) assert(shape < 0.5 && shape > 0)
+    else assert(shape > 0.73 && shape < 1)
+    await settled(false)
+    if (value === 500) {
+      await modes.locator('.view-demo-action button').click()
+      await modes.waitForURL('**/view/serif')
+      await modes.waitForFunction(() => !document.querySelector('.font-morph-blend-root'))
+      // Sample before the next animation callback, so the controller's first
+      // ResizeObserver delivery cannot be masked by a subsequent repaint.
+      await modes.evaluate(() => {
+        window.returnCoverage = []
+        const sample = () => {
+          const layer = document.querySelector('[data-mode-progress]')
+          if (layer && document.documentElement.dataset.modeTransition === 'controlled') {
+            const native = layer.parentElement.querySelector('span')
+            window.returnCoverage.push(Number(getComputedStyle(layer).opacity) +
+              Number(getComputedStyle(native).opacity))
+          } else if (window.returnCoverage.length) return
+          requestAnimationFrame(sample)
+        }
+        requestAnimationFrame(sample)
+      })
+    }
+    await switchMode()
+    await modes.waitForSelector('html[data-mode-transition="controlled"]')
+    await settled(true)
+    if (value === 500) {
+      const coverage = await modes.evaluate(() => window.returnCoverage)
+      assert(coverage.length > 1 && coverage.every((sum) => Math.abs(1 - sum) < 0.001),
+        `return from serif must never flash or double-paint: ${coverage}`)
+    }
+    assert.equal(await slider.inputValue(), String(value))
+  }
+  // Retarget a moving specimen, then return while a normal View morph is active.
+  await slider.fill('500')
+  await switchMode()
+  await modes.waitForSelector('html[data-mode-transition="view"]')
+  await modes.locator('.view-demo-action button').evaluate((button) => button.click())
+  await modes.waitForURL('**/view/serif')
+  assert.equal(await modes.locator('.font-morph-blend-root').count(), 1)
+  await settled(false)
+  await modes.locator('.view-demo-action button').click()
+  await modes.waitForSelector('html[data-font-morph-active]')
+  await modes.waitForFunction(() => document.querySelector('.font-morph-target-layer') &&
+    document.querySelector('canvas.font-morph-layer')?.style.opacity === '1')
+  await modes.locator('.demo-switch-link').evaluate((link) => link.click())
+  await modes.waitForSelector('html[data-mode-transition="controlled"]')
+  assert.equal(await modes.locator('.font-morph-blend-root').count(), 1)
+  assert.equal(await modes.locator('html[data-font-morph-active]').count(), 0)
+  await slider.fill('310')
+  await settled(true)
+  assert.equal(await slider.inputValue(), '310')
+  await switchMode()
+  await modes.waitForFunction(() => Number(document.querySelector('[data-mode-progress]')?.dataset.modeProgress) < 0.18)
+  await modes.goBack()
+  await modes.waitForSelector('html[data-mode-transition="controlled"]')
+  await modes.goForward()
+  await modes.waitForSelector('html[data-mode-transition="view"]')
+  await modes.goBack()
+  await settled(true)
+  assert.equal(await slider.inputValue(), '310')
+  await modes.emulateMedia({ reducedMotion: 'reduce' })
+  await switchMode()
+  await modes.waitForSelector('.view-heading')
+  assert.equal(await modes.locator('[data-mode-transition]').count(), 0)
+  await settled(false)
+  await modes.close()
+
+  // Stop just before the 760 ms handoff. Compare RGB coverage against
+  // the settled specimen, normalized by its contrast with the paper.
+  function checkLanding(animated, settled, label) {
+    let difference = 0
+    let contrast = 0
+    for (let i = 0; i < settled.length; i++) {
+      difference += Math.abs(animated[i] - settled[i])
+      contrast += Math.abs(settled[i] - settled[i % 4])
+    }
+    assert(contrast > 0 && difference / contrast < 0.02,
+      `${label}: relative pixel error ${difference / contrast}`)
+  }
+  for (const [locale, width, height = 844] of [['en', 1280], ['ja', 390], ['en', 989, 547]]) {
+    const audit = await browser.newPage({ viewport: { width, height }, colorScheme: 'light' })
+    audit.on('pageerror', (error) => errors.push(error.message))
+    await audit.clock.install({ time: new Date('2026-01-01T00:00:00Z') })
+    await audit.goto(`http://127.0.0.1:${address.port}/${locale}`, { waitUntil: 'networkidle' })
+    await audit.waitForSelector('[data-demo-status="ready"]')
+    await audit.clock.pauseAt(new Date('2026-01-01T00:02:00Z'))
+    for (const value of [0, 500, 731, 850, 1000]) {
+      await audit.locator('#progress').fill(String(value))
+      await audit.clock.runFor(208)
+      const track = value === 850
+      const hideReferences = track && await audit.addStyleTag({
+        content: '.endpoint,.endpoint-caption { opacity: 0 !important }',
+      })
+      const stage = await audit.locator('.stage').boundingBox()
+      const inkCenter = async () => {
+        const { data, width } = PNG.sync.read(await audit.screenshot({ clip: stage }))
+        let mass = 0
+        let moment = 0
+        for (let i = 0; i < data.length; i += 4) {
+          const ink = Math.abs(data[i + 1] - data[1])
+          mass += ink
+          moment += ink * Math.floor(i / 4 / width)
+        }
+        return moment / mass
+      }
+      for (const mode of ['view', 'controlled']) {
+        const trajectory = track ? [await inkCenter()] : []
+        await audit.locator('.demo-switch-link').evaluate((link) => link.click())
+        await audit.waitForSelector(`html[data-mode-transition="${mode}"]`, { state: 'attached' })
+        let elapsed = 0
+        if (track) {
+          for (const at of [16, 32, 48, 64, 96, 144, 608, 656, 688, 720, 736]) {
+            await audit.clock.runFor(at - elapsed)
+            trajectory.push(await inkCenter())
+            elapsed = at
+          }
+        }
+        await audit.clock.runFor(752 - elapsed)
+        await audit.evaluate(() => Promise.all(document.getAnimations().map((effect) => effect.finished)))
+        const clip = await audit.locator(mode === 'view' ? '.view-heading' : '.stage').boundingBox()
+        assert(clip)
+        const pixels = async () => PNG.sync.read(await audit.screenshot({ clip })).data
+        const animated = await pixels()
+        assert.equal(await audit.locator('[data-mode-progress]').count(), 1)
+        await audit.clock.runFor(48)
+        const settled = await pixels()
+        if (track) {
+          trajectory.push(await inkCenter())
+          // The resting centroids vary with font, size and script. A jolt is
+          // a sudden step or an excursion beyond them, not net vertical travel.
+          const start = trajectory[0]
+          const end = trajectory.at(-1)
+          const overshoot = Math.max(Math.max(...trajectory) - Math.max(start, end),
+            Math.min(start, end) - Math.min(...trajectory))
+          assert(overshoot < 0.5, `${locale} to ${mode}: vertical overshoot ${trajectory}`)
+          for (const tail of [trajectory.slice(0, 5), trajectory.slice(-5)]) {
+            for (let i = 1; i < tail.length; i++) {
+              assert(Math.abs(tail[i] - tail[i - 1]) < 0.25,
+                `${locale} to ${mode}: sudden vertical step ${tail}`)
+            }
+          }
+        }
+        assert.equal(await audit.locator('[data-mode-progress]').count(), 0)
+        checkLanding(animated, settled, `${locale} ${value / 10}% to ${mode}`)
+      }
+      if (hideReferences) await hideReferences.evaluate((style) => style.remove())
+    }
+    // Approach an intermediate value from the opposite face, then watch
+    // through the delayed refresh save, not just the last animation frame.
+    await audit.locator('#progress').fill('850')
+    await audit.clock.runFor(208)
+    const clip = await audit.locator('.stage').boundingBox()
+    const original = await audit.screenshot({ clip })
+    for (const selector of ['.demo-switch-link', '.view-demo-action button']) {
+      await audit.locator(selector).evaluate((element) => element.click())
+      await audit.waitForSelector('html[data-mode-transition],html[data-font-morph-active]')
+      await audit.clock.runFor(960)
+      await audit.waitForSelector('.view-heading[data-demo-ink-centered]')
+    }
+    await audit.waitForURL('**/view/sans')
+    await audit.locator('.demo-switch-link').evaluate((element) => element.click())
+    await audit.waitForSelector('html[data-mode-transition="controlled"]')
+    await audit.clock.runFor(752)
+    await audit.evaluate(() => Promise.all(document.getAnimations().map((effect) => effect.finished)))
+    const landing = PNG.sync.read(await audit.screenshot({ clip })).data
+    checkLanding(landing, PNG.sync.read(original).data, `${locale} ${width}px Sans to 85%`)
+    await audit.clock.runFor(48)
+    await audit.evaluate(async () => {
+      await Promise.all(document.getAnimations().map((effect) => effect.finished))
+      const context = document.querySelector('canvas[data-font-morph-sdf]').getContext('2d')
+      const clear = context.clearRect.bind(context)
+      window.afterSettlement = 0
+      context.clearRect = (...args) => {
+        window.afterSettlement++
+        clear(...args)
+      }
+      localStorage.removeItem('glyphflux:refresh-frame')
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await audit.clock.runFor(480)
+    assert.equal(await audit.evaluate(() => window.afterSettlement), 0)
+    assert.equal(await audit.evaluate(() =>
+      JSON.parse(localStorage.getItem('glyphflux:refresh-frame')).progress), 0.85)
+    assert(original.equals(await audit.screenshot({ clip })), '85% must settle on the original pixels')
+    await audit.close()
+  }
 
   const visit = await browser.newPage({ colorScheme: 'light' })
   visit.on('pageerror', (error) => errors.push(error.message))

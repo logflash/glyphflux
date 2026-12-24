@@ -4,9 +4,34 @@ import {
   easedOutlineProgress,
   endpointHandoffOpacities,
   segmentProgress,
+  spring,
 } from '../timing'
 
 describe('endpoint handoff timing', () => {
+  it('carries velocity through a turn, then brakes and settles without a tail', () => {
+    const x = (t: number) => spring(0.4, 0, 1, t)
+    expect(x(0)).toBe(0.4)
+    expect((x(1e-6) - x(0)) / 1e-6).toBeCloseTo(1, 4)
+    expect(x(0.05)).toBeGreaterThan(x(0))
+    expect(x(0.5)).toBeLessThan(x(0))
+    expect(x(0.999)).toBeCloseTo(0, 8)
+    expect(x(1)).toBe(0)
+  })
+
+  it('keeps fast redirects within the outline pair and does not depend on sample order', () => {
+    for (const from of [0, 0.001, 0.5, 0.999, 1]) {
+      for (const velocity of [-20, 20]) {
+        const sample = (t: number) => spring(from, 1 - from, velocity, t, 0, 1)
+        const mid = sample(0.5)
+        for (let i = 0; i <= 100; i++) {
+          expect(sample(i / 100)).toBeGreaterThanOrEqual(0)
+          expect(sample(i / 100)).toBeLessThanOrEqual(1)
+        }
+        expect(sample(0.5)).toBe(mid)
+      }
+    }
+  })
+
   it('retraces the same outline clock across Back, Forward and replay seeks', () => {
     const back = { from: 0.4, to: 0 } as const
     expect(segmentProgress(0, back)).toBe(0.4)

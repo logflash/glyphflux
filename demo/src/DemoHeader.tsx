@@ -10,6 +10,7 @@ const repository = 'https://github.com/logflash/glyphflux'
 interface DemoHeaderProps {
   locale: string
   mode: 'controlled' | 'view'
+  progress?: number
   onLocaleChange: (locale: string) => void
 }
 
@@ -65,7 +66,7 @@ export function ProjectInfo() {
   )
 }
 
-export function DemoHeader({ locale, mode, onLocaleChange }: DemoHeaderProps) {
+export function DemoHeader({ locale, mode, progress = 0, onLocaleChange }: DemoHeaderProps) {
   const controlled = mode === 'controlled'
   const selectId = controlled ? 'locale' : 'view-locale'
   return (
@@ -89,7 +90,7 @@ export function DemoHeader({ locale, mode, onLocaleChange }: DemoHeaderProps) {
             state={true}
             className="demo-switch-link"
             to="/$language/view/$style"
-            params={{ language: locale, style: 'sans' }}
+            params={{ language: locale, style: progress > 0.5 ? 'serif' : 'sans' }}
             aria-label="See the view transition demo"
           >
             View transition

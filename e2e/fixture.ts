@@ -1,6 +1,8 @@
 import {
   FONT_MORPH_RECORD_EVENT,
   beginFontMorph,
+  createFontMorphProgressController,
+  interruptFontMorph,
   configureFontMorph,
   createFontMorphFrameRenderer,
   prepareFontMorph,
@@ -16,6 +18,7 @@ declare global {
       prepare: () => Promise<void>
       prepareUnknown: () => Promise<void>
       begin: () => boolean
+      handoffs: () => Promise<void>
       simulateBrowserTextScaling: () => void
       moveDestination: () => void
       reverse: () => boolean
@@ -78,6 +81,37 @@ window.fontMorphFixture = {
     await prepareFontMorph('sample')
   },
   begin: () => beginFontMorph('sample'),
+  handoffs: async () => {
+    const source = endpoint('sans')
+    const target = endpoint('serif')
+    source.removeAttribute('data-font-morph')
+    target.removeAttribute('data-font-morph')
+    document.querySelector('#fixture')!.replaceChildren(source, target)
+    const first = await createFontMorphProgressController({ source, target, initialProgress: 0.7 })
+    const second = await createFontMorphProgressController({ source: target, target: source })
+    second.setFrame(first.captureFrame())
+    if (Math.abs(second.progress - 0.3) > 1e-6) throw new Error('Wrong direction')
+    first.destroy()
+    const layer = second.element
+    if (!beginFontMorph('sample', second)) throw new Error('Unable to hand off controller')
+    second.destroy()
+    document.querySelector('#fixture')!.append(endpoint('sans'))
+    const before = events.length
+    while (events.length === before) await new Promise(requestAnimationFrame)
+    await new Promise(requestAnimationFrame)
+    if (!layer.isConnected) throw new Error('Lost active renderer')
+    const frame = interruptFontMorph('sample')
+    if (!frame) throw new Error('No active frame')
+    const third = await createFontMorphProgressController({ source, target })
+    third.setFrame(frame)
+    frame.release()
+    if (Math.abs(1 - third.progress - frame.progress) > 1e-6 || layer.isConnected) {
+      throw new Error('Failed live-to-controlled handoff')
+    }
+    third.destroy()
+    source.remove()
+    target.remove()
+  },
   simulateBrowserTextScaling: () => {
     document.documentElement.classList.add('simulated-mobile-text-scaling')
   },

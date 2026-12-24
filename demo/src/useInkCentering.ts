@@ -1,7 +1,7 @@
 import type { RefObject } from 'react'
 import { useLayoutEffect } from 'react'
 import { applyComputedCanvasTextStyle } from './canvasText'
-import { clearRestoredRefreshFrame } from './refreshFrame'
+import { rememberViewMetrics } from './refreshFrame'
 
 function centerVisibleInk(
   text: HTMLElement,
@@ -11,15 +11,17 @@ function centerVisibleInk(
   const style = getComputedStyle(text)
   const context = text.ownerDocument.createElement('canvas').getContext('2d')
   if (!context) return
-  applyComputedCanvasTextStyle(context, style)
-  // Cap each specimen in container units before centering its ink. The same
-  // number of characters can occupy very different widths across scripts.
+  // Measure at a fixed em size. Measuring at the fitted size feeds font
+  // rounding back into the next ResizeObserver pass, moving the destination
+  // after the animation has already captured it.
   const content = text.textContent ?? ''
-  const widthInEm = context.measureText(content).width / parseFloat(style.fontSize)
+  const em = 100
+  applyComputedCanvasTextStyle(context, style, em + 'px')
+  const widthInEm = context.measureText(content).width / em
   if (widthInEm > 0) {
     shifted.style.setProperty('--word-width', String(widthInEm))
-    applyComputedCanvasTextStyle(context, style)
   }
+  applyComputedCanvasTextStyle(context, style)
   const metrics = context.measureText(content)
 
   const marker = text.ownerDocument.createElement('i')
@@ -28,7 +30,9 @@ function centerVisibleInk(
     'display:inline-block;width:0;height:0;margin:0;padding:0;border:0;vertical-align:baseline;'
   text.append(marker)
   const baseline = marker.getBoundingClientRect().top
+  const line = text.getBoundingClientRect()
   marker.remove()
+  if (line.height > 0) text.dataset.demoBaseline = String((baseline - line.top) / line.height)
 
   const inkOffset = (metrics.actualBoundingBoxDescent - metrics.actualBoundingBoxAscent) / 2
   const bounds = container.getBoundingClientRect()
@@ -69,8 +73,8 @@ export function useInkCentering(
       centerVisibleInk(text, container, shifted)
       if (reveal) {
         shifted.dataset.demoInkCentered = ''
-        clearRestoredRefreshFrame('view')
       }
+      if (text === shifted && shifted.hasAttribute('data-demo-ink-centered')) rememberViewMetrics(text)
     }
     const refresh = () => update()
     const fonts = text.ownerDocument.fonts

@@ -10,31 +10,12 @@ import { configureDemoGlyphflux } from './configureGlyphflux'
 import { DemoHeader } from './DemoHeader'
 import { loadManifest, type DemoManifest } from './demoData'
 import { clearRestoredRefreshFrame, persistControlledRefreshFrame, rememberEndpointMetrics } from './refreshFrame'
+import { type Box, enterControlled, finishModeTransition, interpolatedBox, leaveControlled } from './modeTransition'
 import { useInkCentering } from './useInkCentering'
 import { persistProgress, resetEvent, sliderColor, storedProgress } from './progress'
 
 const stops = Array.from({ length: 33 }, (_, index) => sliderColor(index / 32))
 const track = `linear-gradient(to right in srgb, ${stops.join(', ')})`
-
-interface Box {
-  left: number
-  top: number
-  width: number
-  height: number
-}
-
-function interpolate(source: number, target: number, progress: number) {
-  return source + (target - source) * progress
-}
-
-function interpolatedBox(source: Box, target: Box, progress: number): Box {
-  return {
-    left: interpolate(source.left, target.left, progress),
-    top: interpolate(source.top, target.top, progress),
-    width: interpolate(source.width, target.width, progress),
-    height: interpolate(source.height, target.height, progress),
-  }
-}
 
 function positionExactEndpoint(element: HTMLElement | null, endpoint: Box, current: Box) {
   if (!element) return
@@ -87,7 +68,10 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
     const restored = storedProgress()
     progressRef.current = restored
     setProgress(restored)
-    const reset = () => setProgress(0.5)
+    const reset = () => {
+      finishModeTransition()
+      setProgress(0.5)
+    }
     window.addEventListener(resetEvent, reset)
     return () => window.removeEventListener(resetEvent, reset)
   }, [])
@@ -124,9 +108,16 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
 
   useEffect(() => {
     if (!ready) return
-    const persist = () =>
-      persistControlledRefreshFrame(locale, progress, controllerRef.current)
-    const timeout = window.setTimeout(persist, 150)
+    const persist = () => {
+      if (!document.documentElement.dataset.modeTransition)
+        persistControlledRefreshFrame(locale, progress, controllerRef.current)
+    }
+    const saveWhenSettled = () => {
+      if (document.documentElement.dataset.modeTransition) {
+        timeout = window.setTimeout(saveWhenSettled, 150)
+      } else persist()
+    }
+    let timeout = window.setTimeout(saveWhenSettled, 150)
     window.addEventListener('beforeunload', persist)
     window.addEventListener('pagehide', persist)
     return () => {
@@ -175,7 +166,11 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
 
     return () => {
       disposed = true
-      controllerRef.current?.destroy()
+      const controller = controllerRef.current
+      if (controller) leaveControlled(locale, {
+        controller, source, target,
+        progress: progressRef.current,
+      })
       controllerRef.current = null
     }
   }, [locale, sample])
@@ -187,6 +182,9 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
     if (!controller || !source || !target) return
 
     controller.refresh()
+    // Keep colors and metrics current without replacing an in-flight frame
+    // with the slider's eventual position.
+    if (document.documentElement.dataset.modeTransition === 'controlled') return
     controller.setProgress(progress)
     controller.element.style.opacity = String(handoff.renderer)
     controller.element.style.visibility = ready ? 'visible' : 'hidden'
@@ -198,7 +196,10 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
     const currentBox = interpolatedBox(sourceBox, targetBox, progress)
     positionExactEndpoint(exactSourceRef.current, sourceBox, currentBox)
     positionExactEndpoint(exactTargetRef.current, targetBox, currentBox)
-    if (ready) clearRestoredRefreshFrame('controlled')
+    if (ready) {
+      clearRestoredRefreshFrame()
+      enterControlled(locale, { controller, source, target, progress })
+    }
   }, [handoff.renderer, layoutVersion, locale, progress, ready])
 
   return (
@@ -212,6 +213,7 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
       <DemoHeader
         locale={locale}
         mode="controlled"
+        progress={progress}
         onLocaleChange={(nextLocale) => {
           persistProgress(0)
           setProgress(0)
@@ -292,6 +294,7 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
           aria-disabled={!ready}
           onChange={(event) => {
             const nextProgress = Number(event.target.value) / 1000
+            finishModeTransition()
             persistProgress(nextProgress)
             setProgress(nextProgress)
           }}

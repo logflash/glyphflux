@@ -9,11 +9,51 @@ function clamp(value: number) {
 export interface MorphSegment {
   from: number
   to: 0 | 1
+  /** Exact cut in the preceding recording, including non-linear paths. */
+  previousElapsed?: number
+  motion?: {
+    rect: MotionBox
+    velocity: MotionBox
+    phaseVelocity: number
+    geometry: number
+    geometryVelocity: number
+  }
+}
+
+type MotionBox = { left: number; top: number; width: number; height: number }
+
+// Critically damped spring in normalized time. Map the finite animation
+// interval onto [0, infinity) with unit initial slope. The analytical solution
+// preserves incoming velocity and can be sampled in any order during replay.
+export function spring(from: number, to: number, velocity: number, t: number,
+  lower = -Infinity, upper = Infinity) {
+  if (t <= 0) return from
+  if (t >= 1) return to
+  const time = t / (1 - t)
+  const room = velocity > 0 ? upper - from : from - lower
+  // Keep bounded coordinates (outline phase, positive dimensions) inside
+  // their domain even when the incoming velocity points away from the goal.
+  const rate = 4
+  const offset = from - to
+  const decay = Math.exp(-rate * time)
+  const carry = room > 0 ? velocity * time * Math.exp(-Math.abs(velocity) / room * time) : 0
+  return to + (offset * (1 + rate * time) + carry) * decay
+}
+
+export function segmentBox(t: number, segment: MorphSegment, destination: MotionBox): MotionBox {
+  const { rect, velocity } = segment.motion!
+  return {
+    left: spring(rect.left, destination.left, velocity.left, t),
+    top: spring(rect.top, destination.top, velocity.top, t),
+    width: spring(rect.width, destination.width, velocity.width, t, 0),
+    height: spring(rect.height, destination.height, velocity.height, t, 0),
+  }
 }
 
 export function segmentProgress(progress: number, segment?: MorphSegment) {
   const t = clamp(progress)
   if (!segment) return t
+  if (segment.motion) return spring(segment.from, segment.to, segment.motion.phaseVelocity, t, 0, 1)
   return segment.from * (1 - t) + segment.to * t
 }
 

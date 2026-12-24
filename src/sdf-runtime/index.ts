@@ -16,17 +16,21 @@ function smoothstep(value: number) {
 }
 
 function sample(field: Uint8Array, size: number, x: number, y: number) {
-  const clampedX = clamp(x, 0, size - 1)
-  const clampedY = clamp(y, 0, size - 1)
-  const x0 = Math.floor(clampedX)
-  const y0 = Math.floor(clampedY)
-  const x1 = Math.min(size - 1, x0 + 1)
-  const y1 = Math.min(size - 1, y0 + 1)
-  const fractionX = clampedX - x0
-  const fractionY = clampedY - y0
-  const top = interpolate(field[y0 * size + x0], field[y0 * size + x1], fractionX)
-  const bottom = interpolate(field[y1 * size + x0], field[y1 * size + x1], fractionX)
-  return interpolate(top, bottom, fractionY)
+  const last = size - 1
+  const u = x < 0 ? 0 : x > last ? last : x
+  const v = y < 0 ? 0 : y > last ? last : y
+  // Texture coordinates are clamped and nonnegative.
+  const x0 = u | 0
+  const y0 = v | 0
+  const left = y0 * size + x0
+  const right = x0 < last ? left + 1 : left
+  const row = y0 < last ? size : 0
+  const fx = u - x0
+  const fy = v - y0
+  // Preserve the exact barycentric arithmetic used for reverse playback.
+  const top = field[left] * (1 - fx) + field[right] * fx
+  const bottom = field[left + row] * (1 - fx) + field[right + row] * fx
+  return top * (1 - fy) + bottom * fy
 }
 
 interface PreparedRegion {
@@ -123,7 +127,10 @@ function validateBuffers(
 }
 
 function alphaFromDistance(distance: number, ramp = MINIMUM_SDF_COVERAGE_RAMP) {
-  const coverage = Math.round(clamp(0.5 + (distance - 128) / ramp, 0, 1) * 255)
+  const delta = distance - 128
+  if (delta < -0.5 * ramp) return 0
+  if (delta > 0.5 * ramp) return 255
+  const coverage = Math.round((0.5 + delta / ramp) * 255)
   // Widening the antialiasing band must not move its structural boundary.
   // Reserve the upper half of coverage for positive signed distance and the
   // lower half for negative/zero distance; the one-level correction is below
@@ -154,16 +161,20 @@ function renderFrame(
   validateBuffers(pair, output)
   const source = pair.source.distance
   const target = pair.target.distance
-  if (!alpha && clampedProgress === 0) {
-    output.set(source)
-    return output
-  }
-  if (!alpha && clampedProgress === 1) {
-    output.set(target)
+  if (clampedProgress === 0 || clampedProgress === 1) {
+    // Endpoint calibration reads the same 256 possible distances repeatedly.
+    const field = clampedProgress === 0 ? source : target
+    if (!alpha) {
+      output.set(field)
+      return output
+    }
+    const palette = new Uint8ClampedArray(256)
+    for (let i = 0; i < palette.length; i++) palette[i] = alphaFromDistance(i, coverageRamp)
+    for (let i = 0; i < field.length; i++) output[i] = palette[field[i]]
     return output
   }
 
-  if (pair.warpRegions.length === 0 || clampedProgress === 0 || clampedProgress === 1) {
+  if (pair.warpRegions.length === 0) {
     for (let index = 0; index < output.length; index += 1) {
       const distance = interpolate(source[index], target[index], outlineProgress)
       output[index] = alpha ? alphaFromDistance(distance, coverageRamp) : distance
@@ -173,6 +184,17 @@ function renderFrame(
 
   const regions = prepareRegions(pair, outlineProgress)
   const biasProgress = 4 * outlineProgress * (1 - outlineProgress)
+  // The falloff is separable. Compute each axis weight once per coordinate.
+  const size = pair.size
+  const weights = new Float64Array(2 * size * regions.length)
+  for (let i = 0; i < regions.length; i++) {
+    const region = regions[i]
+    const base = 2 * size * i
+    for (let j = 0; j < size; j++) {
+      weights[base + j] = 1 - smoothstep(Math.abs(j - region.centerX) * region.inverseRadiusX)
+      weights[base + size + j] = 1 - smoothstep(Math.abs(j - region.centerY) * region.inverseRadiusY)
+    }
+  }
   let index = 0
   for (let y = 0; y < pair.size; y += 1) {
     for (let x = 0; x < pair.size; x += 1, index += 1) {
@@ -180,12 +202,11 @@ function renderFrame(
       let offsetY = 0
       let totalWeight = 0
       let distanceBias = 0
-      for (const region of regions) {
-        const normalizedX = Math.abs(x - region.centerX) * region.inverseRadiusX
-        if (normalizedX >= 1) continue
-        const normalizedY = Math.abs(y - region.centerY) * region.inverseRadiusY
-        if (normalizedY >= 1) continue
-        const weight = (1 - smoothstep(normalizedX)) * (1 - smoothstep(normalizedY))
+      for (let i = 0; i < regions.length; i++) {
+        const base = 2 * size * i
+        const weight = weights[base + x] * weights[base + size + y]
+        if (weight === 0) continue
+        const region = regions[i]
         offsetX += region.shiftX * weight
         offsetY += region.shiftY * weight
         totalWeight += weight

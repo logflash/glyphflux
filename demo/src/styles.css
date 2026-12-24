@@ -199,13 +199,12 @@ main {
 
 .modes {
   display: grid;
-  grid-template-columns: 56% 44%;
+  grid-template-columns: 56fr 44fr;
+  gap: 6px;
   width: min(100%, 418px);
-  font: 600 clamp(16px, 3cqw, 21px)/1.3 var(--serif);
+  font: 14.5px/19px 'IBM Plex Sans', sans-serif;
   letter-spacing: -0.01em;
-  border: 1px solid var(--rule);
-  border-radius: 7px;
-  padding: 3px;
+  padding: 4px 0;
 }
 
 .modes > * {
@@ -214,12 +213,18 @@ main {
   place-items: center;
   text-align: center;
   min-height: 38px;
-  border-radius: 4px;
+  border-radius: 99px;
 }
 
 .modes h1 {
+  font-weight: 500;
   background: color-mix(in srgb, var(--lavender) 55%, var(--paper));
   color: var(--ink);
+}
+
+.modes a {
+  color: var(--muted);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 38%, transparent);
 }
 
 [data-theme='dark'] .modes h1 {
@@ -340,7 +345,7 @@ select:focus-visible {
   visibility: hidden;
 }
 
-html[data-demo-measured] .endpoint-stack:not([data-demo-ink-centered]) {
+html[data-demo-measured] .endpoint-stack {
   visibility: visible;
 }
 html[data-demo-measured] .source-endpoint {
@@ -363,8 +368,13 @@ html[data-demo-native-endpoint='target'] .target-endpoint .exact-endpoint {
   opacity: 1 !important;
 }
 
-html[data-demo-refresh-frame='controlled']::after,
-html[data-demo-refresh-frame='view']::after {
+html[data-demo-view-measured] .view-heading:not([data-demo-ink-centered]) {
+  --word-width: var(--view-width);
+  --demo-ink-offset: var(--view-offset);
+  visibility: visible;
+}
+
+html[data-demo-refresh-frame='controlled']::after {
   position: absolute;
   z-index: 2147483646;
   top: var(--demo-refresh-top);
@@ -374,18 +384,12 @@ html[data-demo-refresh-frame='view']::after {
   background-image: var(--demo-refresh-image);
   background-position: center;
   background-repeat: no-repeat;
-  background-size: 100% 100%;
+  background-size: 100% auto;
   content: '';
   pointer-events: none;
 }
 
-/* Browser chrome can change the available height without resizing the word. */
-html[data-demo-refresh-frame='controlled']::after {
-  background-size: 100% auto;
-}
-
-html[data-demo-refresh-frame='controlled'] .endpoint-row,
-html[data-demo-refresh-frame='view'] .view-heading {
+html[data-demo-refresh-frame='controlled'] .endpoint-row {
   visibility: hidden;
 }
 
@@ -423,7 +427,7 @@ html[data-demo-restoring-progress] output[for='progress']::after {
 }
 
 html:not([data-demo-native-endpoint]) [data-font-profile='tamil'] .endpoint {
-  opacity: clamp(0, var(--reference-opacity), 0.16);
+  opacity: clamp(0, var(--demo-reference-opacity, var(--reference-opacity)), 0.16);
 }
 
 .exact-endpoint {
@@ -544,6 +548,8 @@ input[aria-disabled='true'], button:disabled { cursor: wait; }
 
 .view-heading {
   position: relative;
+  /* Keep the same composited text antialiasing as the moving specimen. */
+  backface-visibility: hidden;
   /* Match the default ligatures in the demo's HarfBuzz-shaped runs. */
   font-variant-ligatures: normal;
   margin: 0;
@@ -589,7 +595,11 @@ input[aria-disabled='true'], button:disabled { cursor: wait; }
 @media (hover: hover) {
   .project nav a:hover { color: var(--ink); background: var(--hover); }
   .theme-toggle:hover { color: var(--ink); border-color: var(--muted); }
-  .modes a:hover { background: color-mix(in srgb, var(--side) 55%, transparent); }
+  .modes a:hover {
+    color: var(--ink);
+    background: var(--side);
+    box-shadow: inset 0 0 0 1px var(--lavender);
+  }
   .view-demo button:hover { background: color-mix(in srgb, var(--gold) 12%, transparent); }
   .serif button:hover { background: var(--side); }
 }
@@ -625,7 +635,9 @@ input[aria-disabled='true'], button:disabled { cursor: wait; }
     padding: 28px 0 32px;
     border-top: 1px solid var(--rule);
   }
-  footer small { font-size: 11px; }
+  /* The specimen flexes into the remaining space. Reserve the loaded
+     copyright line's height even while the fallback font is in use. */
+  footer small { font-size: 11px; line-height: 14px; }
   main, .view-demo-scene {
     display: flex;
     flex-direction: column;
@@ -639,15 +651,10 @@ input[aria-disabled='true'], button:disabled { cursor: wait; }
   }
   .modes {
     width: min(100%, 360px);
-    font: 14.5px/19px 'IBM Plex Sans', sans-serif;
-    border-radius: 0;
-    border: 0;
-    gap: 6px;
     grid-template-columns: 55fr 45fr;
     padding: 12px 0;
   }
-  .modes > * { min-height: 33px; border-radius: 99px; }
-  .modes h1 { font-weight: 500; }
+  .modes > * { min-height: 33px; }
   .stage, .view-heading-position {
     flex: 1 0 auto;
     height: auto;
@@ -694,4 +701,21 @@ input[aria-disabled='true'], button:disabled { cursor: wait; }
 
 @media (forced-colors: active) {
   input[type='range'] { appearance: auto; }
+}
+
+/* The shared progress layer owns the word only during a mode change. */
+html[data-mode-transition] .view-heading,
+html[data-mode-transition] .exact-endpoint {
+  visibility: hidden;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-mode-transition='controlled'] :is(.endpoint-row, .endpoint-caption, .progress-control),
+  html[data-mode-transition='view'] .view-demo-action {
+    animation: show-controls 220ms ease-out;
+  }
+}
+
+@keyframes show-controls {
+  from { opacity: 0; }
 }

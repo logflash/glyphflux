@@ -159,6 +159,36 @@ The route can also change surrounding content, position, size, and color.
 Glyphflux reconstructs the precomputed correspondence in the browser, so the
 transition adds little runtime overhead.
 
+### Hand off a moving word
+
+Call `beginFontMorph('title')` again before replacing the endpoint. If the word
+is still moving, Glyphflux carries its position and velocity toward the next
+mounted endpoint with a critically damped spring. This works for reversals and
+new destinations using the same key, text and prepared font pair. Once the
+animation settles, the next navigation starts with the usual easing.
+
+For a controlled morph, `setProgress(t, bounds)` accepts an optional viewport
+rectangle in CSS pixels. Transfer a frame between compatible controllers with
+`next.setFrame(previous.captureFrame())`, then destroy the previous controller.
+The controllers can use opposite orders for the same two faces.
+
+To switch from controlled to live, call `beginFontMorph('title', controller)`
+before navigation. A successful call takes ownership of the renderer. For the
+opposite direction, mount the controlled pair and take over the live frame:
+
+```ts
+import { interruptFontMorph } from 'glyphflux'
+
+const frame = interruptFontMorph('title')
+if (frame) {
+  try {
+    controller.setFrame(frame)
+  } finally {
+    frame.release()
+  }
+}
+```
+
 ## Local demo
 
 From this repository, install dependencies, build the package, and run the
