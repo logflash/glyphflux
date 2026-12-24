@@ -3,6 +3,18 @@ import { useLayoutEffect } from 'react'
 import { applyComputedCanvasTextStyle } from './canvasText'
 import { rememberViewMetrics } from './refreshFrame'
 
+export function measureLine(text: HTMLElement) {
+  const marker = text.ownerDocument.createElement('i')
+  marker.setAttribute('aria-hidden', 'true')
+  marker.style.cssText =
+    'display:inline-block;width:0;height:0;margin:0;padding:0;border:0;vertical-align:baseline;'
+  text.append(marker)
+  const baseline = marker.getBoundingClientRect().top
+  const line = text.getBoundingClientRect()
+  marker.remove()
+  return { baseline, line }
+}
+
 function centerVisibleInk(
   text: HTMLElement,
   container: HTMLElement,
@@ -24,14 +36,7 @@ function centerVisibleInk(
   applyComputedCanvasTextStyle(context, style)
   const metrics = context.measureText(content)
 
-  const marker = text.ownerDocument.createElement('i')
-  marker.setAttribute('aria-hidden', 'true')
-  marker.style.cssText =
-    'display:inline-block;width:0;height:0;margin:0;padding:0;border:0;vertical-align:baseline;'
-  text.append(marker)
-  const baseline = marker.getBoundingClientRect().top
-  const line = text.getBoundingClientRect()
-  marker.remove()
+  const { baseline, line } = measureLine(text)
   if (line.height > 0) text.dataset.demoBaseline = String((baseline - line.top) / line.height)
 
   const inkOffset = (metrics.actualBoundingBoxDescent - metrics.actualBoundingBoxAscent) / 2

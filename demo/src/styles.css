@@ -410,6 +410,29 @@ html[data-demo-restoring-progress] output[for='progress']::after {
 .endpoint,
 .exact-endpoint {
   grid-area: 1 / 1;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.controlled-word {
+  grid-area: 1 / 1;
+  z-index: 1;
+  transform-origin: top left;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  cursor: text;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.controlled-word::selection {
+  color: transparent;
+  background-color: color-mix(in srgb, var(--link) 25%, transparent);
+}
+
+html[data-mode-transition] .controlled-word,
+.demo:not([data-demo-status='ready']) .controlled-word {
+  visibility: hidden;
 }
 
 .endpoint {
@@ -704,6 +727,16 @@ input[aria-disabled='true'], button:disabled { cursor: wait; }
 }
 
 /* The shared progress layer owns the word only during a mode change. */
+.view-handoff {
+  width: max-content;
+  background: var(--paper);
+  z-index: 2147483647;
+}
+
+html[data-mode-transition] .font-morph-progress-layer {
+  mix-blend-mode: normal !important;
+}
+
 html[data-mode-transition] .view-heading,
 html[data-mode-transition] .exact-endpoint {
   visibility: hidden;

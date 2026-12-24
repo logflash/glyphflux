@@ -1486,6 +1486,32 @@ try {
     assert.equal(await modes.locator('.font-morph-blend-root').count(), controlled ? 1 : 0)
   }
   await settled(true)
+  // Hit-test the projected word at both ends and in the middle. Inspect the
+  // browser's native copy selection without writing to the system clipboard.
+  await modes.evaluate(() => {
+    document.addEventListener('copy', event => {
+      window.copiedWord = String(getSelection())
+      event.preventDefault()
+    })
+  })
+  for (const value of [0, 500, 1000]) {
+    await slider.fill(String(value))
+    const word = modes.locator('.controlled-word')
+    const expected = await word.textContent()
+    await word.dblclick()
+    await modes.keyboard.press('Control+c')
+    assert.equal(await modes.evaluate(() => window.copiedWord), expected)
+    await modes.evaluate(() => {
+      window.copiedWord = null
+      getSelection().removeAllRanges()
+    })
+    if (value === 500) {
+      for (const reference of await modes.locator('.endpoint').all()) {
+        await reference.dblclick()
+        assert.equal(await modes.evaluate(() => String(getSelection())), '')
+      }
+    }
+  }
   for (const value of [0, 500, 730, 1000]) {
     await slider.fill(String(value))
     await switchMode()
@@ -1510,9 +1536,12 @@ try {
         const sample = () => {
           const layer = document.querySelector('[data-mode-progress]')
           if (layer && document.documentElement.dataset.modeTransition === 'controlled') {
-            const native = layer.parentElement.querySelector('span')
-            window.returnCoverage.push(Number(getComputedStyle(layer).opacity) +
-              Number(getComputedStyle(native).opacity))
+            const native = layer.parentElement.querySelector('.view-handoff')
+            // Native text now fades over an opaque canvas on a paper backing.
+            // No frame should expose the unpositioned slider or a dimmed layer.
+            window.returnCoverage.push(Number(getComputedStyle(layer).opacity) *
+              Number(getComputedStyle(native).backgroundColor ===
+                getComputedStyle(document.documentElement).backgroundColor))
           } else if (window.returnCoverage.length) return
           requestAnimationFrame(sample)
         }
@@ -1563,6 +1592,67 @@ try {
   assert.equal(await modes.locator('[data-mode-transition]').count(), 0)
   await settled(false)
   await modes.close()
+
+  // A mobile browser can apply its text-size preference a second time when
+  // a heading's computed size is copied to a new, out-of-flow element.
+  const phone = await browser.newPage({
+    viewport: { width: 360, height: 780 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true,
+    colorScheme: 'light',
+  })
+  phone.on('pageerror', error => errors.push(error.message))
+  await phone.clock.install({ time: new Date('2026-01-01T00:00:00Z') })
+  await phone.goto(`http://127.0.0.1:${address.port}/en`, { waitUntil: 'networkidle' })
+  await phone.waitForSelector('[data-demo-status="ready"]')
+  await phone.clock.pauseAt(new Date('2026-01-01T00:02:00Z'))
+  await phone.locator('#progress').fill('500')
+  await phone.clock.runFor(240)
+  await phone.addStyleTag({ content: `
+    .endpoint, .endpoint-caption { opacity: 0 !important }
+    .font-morph-blend-root * { mix-blend-mode: normal !important }
+  ` })
+  const clip = await phone.locator('.stage').boundingBox()
+  const measureWord = async () => {
+    const { data, width } = PNG.sync.read(await phone.screenshot({ clip }))
+    let mass = 0, moment = 0, left = width, right = -1
+    for (let i = 0; i < data.length; i += 4) {
+      const ink = Math.abs(data[i + 1] - data[1])
+      if (ink < 16) continue
+      mass += ink
+      moment += ink * Math.floor(i / 4 / width)
+      left = Math.min(left, i / 4 % width)
+      right = Math.max(right, i / 4 % width)
+    }
+    return { mass, width: right - left + 1, y: moment / mass }
+  }
+  const switchPhone = async mode => {
+    await phone.locator('.demo-switch-link').tap()
+    await phone.waitForSelector(`html[data-mode-transition="${mode}"]`, { state: 'attached' })
+  }
+  await switchPhone('view')
+  await phone.clock.runFor(850)
+  const originalWord = await measureWord()
+  const size = await phone.locator('.view-heading').evaluate(el => parseFloat(getComputedStyle(el).fontSize))
+  for (const factor of [0.85, 1.25]) {
+    const scaleStyle = await phone.addStyleTag({
+      content: `.view-handoff { font-size: ${size * factor}px !important; line-height: 1.5 !important }`,
+    })
+    for (const mode of ['controlled', 'view']) {
+      await switchPhone(mode)
+      let previous = 0
+      for (const at of mode === 'controlled' ? [0, 16, 48, 80, 112] : [656, 688, 720, 752, 768]) {
+        await phone.clock.runFor(at - previous)
+        previous = at
+        const word = await measureWord()
+        assert.ok(Math.abs(word.width / originalWord.width - 1) < 0.04 &&
+          Math.abs(word.y - originalWord.y) < 3 &&
+          Math.abs(word.mass / originalWord.mass - 1) < 0.10,
+          `${factor}x to ${mode} at ${at} ms: ${JSON.stringify({ originalWord, word })}`)
+      }
+      await phone.clock.runFor(900 - previous)
+    }
+    await scaleStyle.evaluate(el => el.remove())
+  }
+  await phone.close()
 
   // Stop just before the 760 ms handoff. Compare RGB coverage against
   // the settled specimen, normalized by its contrast with the paper.

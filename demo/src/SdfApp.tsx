@@ -50,6 +50,7 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
   const targetRef = useRef<HTMLSpanElement>(null)
   const exactSourceRef = useRef<HTMLSpanElement>(null)
   const exactTargetRef = useRef<HTMLSpanElement>(null)
+  const selectableRef = useRef<HTMLSpanElement>(null)
   const sourceStackRef = useRef<HTMLSpanElement>(null)
   const targetStackRef = useRef<HTMLSpanElement>(null)
   const controllerRef = useRef<FontMorphProgressController | null>(null)
@@ -196,6 +197,7 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
     const currentBox = interpolatedBox(sourceBox, targetBox, progress)
     positionExactEndpoint(exactSourceRef.current, sourceBox, currentBox)
     positionExactEndpoint(exactTargetRef.current, targetBox, currentBox)
+    positionExactEndpoint(selectableRef.current, sourceBox, currentBox)
     if (ready) {
       clearRestoredRefreshFrame()
       enterControlled(locale, { controller, source, target, progress })
@@ -233,6 +235,7 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
               ref={sourceRef}
               className="endpoint"
               data-demo-endpoint="source"
+              aria-hidden="true"
               lang={language.language ?? language.code}
               dir={language.direction}
             >
@@ -249,12 +252,23 @@ export function SdfApp({ initialLocale = 'en', onLocaleChange }: SdfAppProps) {
             >
               {language.text}
             </span>
+            {/* The canvas has no text selection. Share its interpolated bounds
+                with one native text run, including at 0% and 100%. */}
+            <span
+              ref={selectableRef}
+              className="controlled-word"
+              lang={language.language ?? language.code}
+              dir={language.direction}
+            >
+              {language.text}
+            </span>
           </span>
           <span ref={targetStackRef} className="endpoint-stack target-endpoint">
             <span
               ref={targetRef}
               className="endpoint"
               data-demo-endpoint="target"
+              aria-hidden="true"
               lang={language.language ?? language.code}
               dir={language.direction}
             >

@@ -1,8 +1,17 @@
 import { DEFAULT_FONT_MORPH_DURATION_MS, interruptFontMorph, type FontMorphProgressController } from '../../src'
 import { easedOutlineProgress, spring } from '../../src/timing'
+import { measureLine } from './useInkCentering'
 
 export type Box = Pick<DOMRect, 'left' | 'top' | 'width' | 'height'>
-type Heading = { box: Box; copy: HTMLElement; stack?: HTMLElement; progress: number; baseline: number }
+type Heading = {
+  box: Box
+  copy: HTMLElement
+  raster: Box
+  rasterBaseline: number
+  stack?: HTMLElement
+  progress: number
+  baseline: number
+}
 type Frame = { box: Box; progress: number; phase: number; heading?: Heading; phaseVelocity?: number }
 type Controlled = {
   controller: FontMorphProgressController
@@ -109,8 +118,10 @@ export function leaveView(locale: string, heading: HTMLElement, progress: number
     return
   }
   if (sameView) return
-  const native = captureHeading(heading, progress)
+  const native = captureHeading(heading, progress, true)
   document.body.append(native.copy)
+  measureRaster(native)
+  alignRaster(native, native.box)
   hold({
     locale,
     frame: { box: native.box, progress, phase: 1, heading: native },
@@ -118,7 +129,7 @@ export function leaveView(locale: string, heading: HTMLElement, progress: number
   })
 }
 
-function captureHeading(heading: HTMLElement, progress: number): Heading {
+function captureHeading(heading: HTMLElement, progress: number, view = false): Heading {
   const box = heading.getBoundingClientRect()
   const style = getComputedStyle(heading)
   const copy = document.createElement('span')
@@ -130,12 +141,29 @@ function captureHeading(heading: HTMLElement, progress: number): Heading {
     position: 'fixed', left: box.left + 'px', top: box.top + 'px',
     color: progress === 0 ? 'var(--link)' : 'var(--ochre)',
     font: style.font, fontFamily: style.fontFamily,
-    fontSize: style.fontSize, fontWeight: style.fontWeight, lineHeight: style.lineHeight,
+    fontSize: style.fontSize, fontWeight: style.fontWeight,
+    lineHeight: String(parseFloat(style.lineHeight) / parseFloat(style.fontSize)),
     fontOpticalSizing: style.fontOpticalSizing, fontVariationSettings: style.fontVariationSettings,
     whiteSpace: 'nowrap', pointerEvents: 'none', transformOrigin: 'top left',
     fontKerning: style.fontKerning, fontVariantLigatures: style.fontVariantLigatures, letterSpacing: style.letterSpacing,
   })
-  return { box, copy, progress, baseline: Number(heading.dataset.demoBaseline) }
+  if (view) copy.className = 'view-handoff'
+  const baseline = Number(heading.dataset.demoBaseline)
+  return { box, raster: box, rasterBaseline: baseline * box.height, copy, progress, baseline }
+}
+
+// Mobile text scaling can differ between an in-flow heading and an overlay.
+// Measure the untransformed copy once in each host, before the first paint.
+function measureRaster(native: Heading) {
+  const { copy, box } = native
+  copy.style.transform = 'none'
+  const { line, baseline } = measureLine(copy)
+  if (!line.width || !box.width) return
+  // A user override may change line spacing independently of the font.
+  // Use the run's advance for scale and its alphabetic baseline for position.
+  const { left, top, width } = line
+  native.raster = { left, top, width, height: box.height * width / box.width }
+  native.rasterBaseline = baseline - top
 }
 
 // Finish the outline first. Only the two rasters of the same finished
@@ -146,21 +174,20 @@ function smoothStep(t: number) {
   return x * x * x * (10 + x * (6 * x - 15))
 }
 
-function alignRaster(layer: HTMLElement, exact: Box, box: Box) {
+function alignRaster(native: Heading, box: Box) {
+  const { copy: layer, raster: exact } = native
   const scaleX = box.width / exact.width
   const scaleY = box.height / exact.height
   const dx = box.left - exact.left
-  const dy = box.top - exact.top
+  const dy = box.top - exact.top + native.baseline * box.height - native.rasterBaseline * scaleY
   // Avoid changing the browser's pixel rounding with a near-identity transform.
   const error = Math.max(Math.abs(dx), Math.abs(dy),
     Math.abs(box.width - exact.width), Math.abs(box.height - exact.height))
   if (error < 0.25 / devicePixelRatio) {
-    layer.style.scale = 'none'
-    layer.style.translate = 'none'
+    layer.style.transform = 'none'
     return
   }
-  layer.style.scale = scaleX + ' ' + scaleY
-  layer.style.translate = dx + 'px ' + dy + 'px'
+  layer.style.transform = `translate(${dx}px, ${dy}px) scale(${scaleX}, ${scaleY})`
 }
 
 function paintNative(layer: FontMorphProgressController['element'], native: Heading, box: Box, coverage: number) {
@@ -171,11 +198,12 @@ function paintNative(layer: FontMorphProgressController['element'], native: Head
     // Match the controlled endpoint's additive blend with its dim reference.
     if (stack) copy.style.left = copy.style.top = '0px'
     copy.style.position = 'absolute'
-    copy.style.mixBlendMode = 'plus-lighter'
+    if (!copy.classList.contains('view-handoff')) copy.style.mixBlendMode = 'plus-lighter'
     parent?.append(copy)
+    measureRaster(native)
   }
   copy.style.opacity = String(coverage)
-  if (coverage) alignRaster(copy, native.box, box)
+  if (coverage) alignRaster(native, box)
 }
 
 function paint({ controller, endpoint, baselines }: Controlled, { box, progress, phase, heading }: Frame) {
@@ -185,7 +213,9 @@ function paint({ controller, endpoint, baselines }: Controlled, { box, progress,
   const layer = controller.element
   if (heading) paintNative(layer, heading, box, viewInk)
   if (endpoint) paintNative(layer, endpoint, box, sliderInk)
-  const opacity = 1 - viewInk - sliderInk
+  // View text is painted over a solid background. Keep the canvas underneath
+  // at full strength so normal source-over compositing preserves coverage.
+  const opacity = 1 - sliderInk
   if (opacity > 0) {
     // Line boxes scale continuously, but native baselines round independently
     // at each font size. Interpolate that difference along with the placement.
@@ -267,7 +297,7 @@ export function enterView(locale: string, heading: HTMLElement, progress: number
     })
     return
   }
-  const native = captureHeading(heading, progress)
+  const native = captureHeading(heading, progress, true)
   // A different View role is a new destination, not a reversal toward
   // the old heading. Start its clock at the visible shape and position.
   if (pending.frame.heading?.progress !== progress) {
