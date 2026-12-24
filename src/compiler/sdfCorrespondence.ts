@@ -55,8 +55,10 @@ function floodRegion(
   ink: boolean,
   visited: Uint8Array,
 ) {
+  // Visit horizontal runs instead of pushing every pixel onto the stack.
+  // Adjacent rows connect only where the runs overlap (four-connectivity).
   const queue = [start]
-  visited[start] = 1
+  const matches = (i: number) => !visited[i] && (field[i] > 128) === ink
   let area = 0
   let minX = size
   let minY = size
@@ -64,50 +66,53 @@ function floodRegion(
   let maxY = -1
   while (queue.length) {
     const index = queue.pop()!
-    area += 1
-    const x = index % size
-    const y = Math.floor(index / size)
-    minX = Math.min(minX, x)
+    if (visited[index]) continue
+    const row = index - (index % size)
+    const y = row / size
+    let left = index
+    let right = index + 1
+    while (left > row && matches(left - 1)) left -= 1
+    while (right < row + size && matches(right)) right += 1
+    visited.fill(1, left, right)
+    area += right - left
+    minX = Math.min(minX, left - row)
+    maxX = Math.max(maxX, right - row - 1)
     minY = Math.min(minY, y)
-    maxX = Math.max(maxX, x)
     maxY = Math.max(maxY, y)
-    const visit = (neighbor: number) => {
-      if (visited[neighbor] || field[neighbor] > 128 !== ink) return
-      visited[neighbor] = 1
-      queue.push(neighbor)
+    for (let offset = -size; offset <= size; offset += 2 * size) {
+      if (row + offset < 0 || row + offset >= field.length) continue
+      let inRun = false
+      for (let i = left + offset; i < right + offset; i += 1) {
+        const hit = matches(i)
+        if (hit && !inRun) queue.push(i)
+        inRun = hit
+      }
     }
-    if (x > 0) visit(index - 1)
-    if (x + 1 < size) visit(index + 1)
-    if (index >= size) visit(index - size)
-    if (index + size < field.length) visit(index + size)
   }
   return { area, minX, minY, maxX, maxY }
 }
 
 function topologySignature(field: ArrayLike<number>, size: number): TopologySignature {
   const minimumArea = minimumStructuralArea(size)
-  const visitedInk = new Uint8Array(field.length)
+  const visited = new Uint8Array(field.length)
   let components = 0
-  for (let start = 0; start < field.length; start += 1) {
-    if (visitedInk[start] || field[start] <= 128) continue
-    if (floodRegion(field, size, start, true, visitedInk).area >= minimumArea) components += 1
-  }
-
-  const visitedBackground = new Uint8Array(field.length)
-  const enqueueBackground = (index: number) => {
-    if (visitedBackground[index] || field[index] > 128) return
-    floodRegion(field, size, index, false, visitedBackground)
-  }
-  for (let coordinate = 0; coordinate < size; coordinate += 1) {
-    enqueueBackground(coordinate)
-    enqueueBackground((size - 1) * size + coordinate)
-    enqueueBackground(coordinate * size)
-    enqueueBackground(coordinate * size + size - 1)
-  }
   let holes = 0
   for (let start = 0; start < field.length; start += 1) {
-    if (visitedBackground[start] || field[start] > 128) continue
-    if (floodRegion(field, size, start, false, visitedBackground).area >= minimumArea) holes += 1
+    if (visited[start]) continue
+    const ink = field[start] > 128
+    const region = floodRegion(field, size, start, ink, visited)
+    if (region.area < minimumArea) continue
+    if (ink) {
+      components += 1
+    } else if (
+      region.minX > 0 &&
+      region.minY > 0 &&
+      region.maxX < size - 1 &&
+      region.maxY < size - 1
+    ) {
+      // Background connected to any edge is exterior, not a counter.
+      holes += 1
+    }
   }
   return { components, holes }
 }
@@ -149,6 +154,7 @@ function topologyPenalty(
   pair: FontMorphSdfGlyphPair,
   regions: FontMorphSdfWarpRegion[],
   range: TopologyRange,
+  cutoff = Infinity,
 ) {
   const candidate = { ...pair, warpRegions: regions }
   let penalty = 0
@@ -163,6 +169,7 @@ function topologyPenalty(
       signature.components - Math.max(range.source.components, range.target.components),
     )
     penalty += outsideRange(signature.holes, range.source.holes, range.target.holes)
+    if (penalty >= cutoff) break
   }
   return penalty
 }
@@ -777,7 +784,11 @@ function selectRegistration(
           .sort()
           .join('|')
         if (next.has(signature)) continue
-        const candidatePenalty = topologyPenalty(pair, candidateSelected, range)
+        // Only the final depth has no successors requiring an exact score.
+        // A tie cannot beat a shorter or equally long registration. Always
+        // validate every frame before accepting a zero-penalty candidate.
+        const cutoff = depth + 1 === maximumAdditions ? Math.max(1, best.penalty) : Infinity
+        const candidatePenalty = topologyPenalty(pair, candidateSelected, range, cutoff)
         const candidateState = { selected: candidateSelected, penalty: candidatePenalty }
         next.set(signature, candidateState)
         if (
@@ -833,7 +844,7 @@ export function discoverSdfWarpRegions(pair: FontMorphSdfGlyphPair): FontMorphSd
             : { distanceBias: region.distanceBias * scale }),
         }),
       )
-      if (topologyPenalty(pair, regions, range) === 0) return regions
+      if (topologyPenalty(pair, regions, range, 1) === 0) return regions
     } catch {
       // Retry at the source field resolution below when a coarse feature is ambiguous.
     }

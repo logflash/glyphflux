@@ -48,6 +48,18 @@ interface ResolvedSdfCompileOptions {
   texturePadding: number
 }
 
+// Sample positions on each axis are independent of the other axis.
+function sampleOffsets(innerSize: number, samples: number, extent: number, stride: number) {
+  const offsets = new Uint32Array(innerSize * samples)
+  for (let pixel = 0; pixel < innerSize; pixel += 1) {
+    for (let sample = 0; sample < samples; sample += 1) {
+      const position = ((pixel + (sample + 0.5) / samples) / innerSize) * extent
+      offsets[pixel * samples + sample] = Math.min(extent - 1, Math.floor(position)) * stride
+    }
+  }
+  return offsets
+}
+
 function fixedMask(
   raster: FontMorphRaster,
   size: number,
@@ -57,21 +69,19 @@ function fixedMask(
   const output = new Uint8Array(size * size)
   const innerSize = size - texturePadding * 2
   const sampleTotal = supersampling * supersampling
-  for (let row = texturePadding; row < size - texturePadding; row += 1) {
-    for (let column = texturePadding; column < size - texturePadding; column += 1) {
+  const rows = sampleOffsets(innerSize, supersampling, raster.height, raster.width)
+  const columns = sampleOffsets(innerSize, supersampling, raster.width, 1)
+  for (let row = 0; row < innerSize; row += 1) {
+    const target = (row + texturePadding) * size + texturePadding
+    for (let column = 0; column < innerSize; column += 1) {
       let coverage = 0
-      for (let sampleY = 0; sampleY < supersampling; sampleY += 1) {
-        const y =
-          ((row - texturePadding + (sampleY + 0.5) / supersampling) / innerSize) * raster.height
-        const sourceRow = Math.min(raster.height - 1, Math.floor(y))
-        for (let sampleX = 0; sampleX < supersampling; sampleX += 1) {
-          const x =
-            ((column - texturePadding + (sampleX + 0.5) / supersampling) / innerSize) * raster.width
-          const sourceColumn = Math.min(raster.width - 1, Math.floor(x))
-          coverage += raster.data[sourceRow * raster.width + sourceColumn]
+      for (let sy = 0; sy < supersampling; sy += 1) {
+        const offset = rows[row * supersampling + sy]
+        for (let sx = 0; sx < supersampling; sx += 1) {
+          coverage += raster.data[offset + columns[column * supersampling + sx]]
         }
       }
-      output[row * size + column] = coverage * 2 >= sampleTotal ? 1 : 0
+      output[target + column] = coverage * 2 >= sampleTotal ? 1 : 0
     }
   }
   return output
@@ -98,7 +108,8 @@ function encodedSignedDistance(data: Uint8Array, size: number, maximumDistance: 
     data,
   }
   const inside = glyphDistanceField(raster)
-  const inverse = Uint8Array.from(data, (value) => (value ? 0 : 1))
+  const inverse = new Uint8Array(data.length)
+  for (let i = 0; i < data.length; i += 1) inverse[i] = data[i] ? 0 : 1
   const outside = glyphDistanceField({ ...raster, data: inverse })
   const output = new Uint8Array(data.length)
   for (let index = 0; index < output.length; index += 1) {

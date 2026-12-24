@@ -3,18 +3,6 @@ import type { FontMorphRaster } from './rasterize'
 const ORTHOGONAL = 3
 const DIAGONAL = 4
 
-function update(
-  distances: Uint16Array,
-  index: number,
-  candidates: readonly [index: number, cost: number][],
-) {
-  let value = distances[index]
-  for (const [candidate, cost] of candidates) {
-    value = Math.min(value, distances[candidate] + cost)
-  }
-  distances[index] = value
-}
-
 /** Deterministic chamfer distance to the nearest background pixel. */
 export function glyphDistanceField(raster: FontMorphRaster) {
   const { width, height, data } = raster
@@ -23,28 +11,25 @@ export function glyphDistanceField(raster: FontMorphRaster) {
     distances[index] = data[index] ? 0xffff : 0
   }
 
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const index = y * width + x
-      if (!data[index]) continue
-      const candidates: [number, number][] = []
-      if (x > 0) candidates.push([index - 1, ORTHOGONAL])
-      if (y > 0) candidates.push([index - width, ORTHOGONAL])
-      if (x > 0 && y > 0) candidates.push([index - width - 1, DIAGONAL])
-      if (x + 1 < width && y > 0) candidates.push([index - width + 1, DIAGONAL])
-      update(distances, index, candidates)
-    }
-  }
-  for (let y = height - 1; y >= 0; y -= 1) {
-    for (let x = width - 1; x >= 0; x -= 1) {
-      const index = y * width + x
-      if (!data[index]) continue
-      const candidates: [number, number][] = []
-      if (x + 1 < width) candidates.push([index + 1, ORTHOGONAL])
-      if (y + 1 < height) candidates.push([index + width, ORTHOGONAL])
-      if (x + 1 < width && y + 1 < height) candidates.push([index + width + 1, DIAGONAL])
-      if (x > 0 && y + 1 < height) candidates.push([index + width - 1, DIAGONAL])
-      update(distances, index, candidates)
+  // Each pass sees the preceding pixel and the three adjacent pixels
+  // in the preceding row. Mirror the offsets without allocating per pixel.
+  for (const step of [1, -1]) {
+    const first = step === 1 ? 0 : width - 1
+    const rowStep = step * width
+    let index = step === 1 ? 0 : width * height - 1
+    for (let row = 0; row < height; row++) {
+      for (let x = first; x >= 0 && x < width; x += step, index += step) {
+        if (!data[index]) continue
+        let best = distances[index]
+        if (x !== first) best = Math.min(best, distances[index - step] + ORTHOGONAL)
+        if (row > 0) {
+          const above = index - rowStep
+          best = Math.min(best, distances[above] + ORTHOGONAL)
+          if (x > 0) best = Math.min(best, distances[above - 1] + DIAGONAL)
+          if (x + 1 < width) best = Math.min(best, distances[above + 1] + DIAGONAL)
+        }
+        distances[index] = best
+      }
     }
   }
   return distances
