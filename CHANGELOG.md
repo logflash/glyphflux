@@ -1,5 +1,11 @@
 # glyphflux
 
+## 0.3.2
+
+### Patch Changes
+
+- b91e45d: Speed up SDF glyph compilation by about 2× on the multilingual demo corpus while preserving byte-identical compiled output.
+
 ## 0.3.1
 
 ### Patch Changes
