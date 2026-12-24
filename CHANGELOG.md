@@ -1,5 +1,11 @@
 # glyphflux
 
+## 0.3.1
+
+### Patch Changes
+
+- 145d621: Respect browser text scaling and baseline placement when switching demo modes. Make the moving word selectable in Controlled mode and exclude the two reference words from selection.
+
 ## 0.3.0
 
 ### Minor Changes
