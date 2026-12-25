@@ -12,7 +12,7 @@ The correspondence is solved deterministically at build time, using signed dista
 interpolates compact prepared geometry at `t ∈ [0, 1]`, with exact DOM-text
 handoffs at both endpoints.
 
-**Demo Site:** [glyphflux.com](https://glyphflux.com)
+**Demo Site:** [glyphflux.logflash.dev](https://glyphflux.logflash.dev)
 
 ## Installation
 
@@ -64,7 +64,7 @@ stacks, each `morphs` entry expands its configured responsive instances, and
 
 The `$schema` property is not required: the CLI always validates the config. If
 your editor supports JSON Schema, you may point it at
-`https://glyphflux.com/config-schema.json` for autocomplete and inline errors.
+`https://glyphflux.logflash.dev/config-schema.json` for autocomplete and inline errors.
 
 Run the workspace version during development:
 

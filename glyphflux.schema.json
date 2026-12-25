@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://glyphflux.com/config-schema.json",
+  "$id": "https://glyphflux.logflash.dev/config-schema.json",
   "title": "Glyphflux configuration",
   "type": "object",
   "additionalProperties": false,
