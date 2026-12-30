@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { relative } from 'node:path'
 import { parseArgs } from 'node:util'
-import { buildGlyphflux } from './build'
+import { buildGlyphflux, outlineCacheChanges } from './build'
 
 export interface GlyphfluxCliIo {
   stdout: (message: string) => void
@@ -17,10 +17,13 @@ function help() {
   return `Usage: glyphflux <command> [options]
 
 Commands:
+  cache diff  List added, changed, and removed outline entries
+  cache sync  Update only changed outlines in the cache
   build       Discover text and generate prepared font-morph data
 
 Options:
   -c, --config <path>  Configuration file (default: glyphflux.config.json)
+      --outline-cache <dir>  Reuse cached outlines (cache commands default to glyphflux.outlines)
       --dry-run        Validate and compile without writing artifacts
   -h, --help           Show this help
   -v, --version        Show the installed Glyphflux version`
@@ -53,6 +56,7 @@ export async function runGlyphfluxCli(
       allowPositionals: true,
       strict: true,
       options: {
+        'outline-cache': { type: 'string' },
         config: { type: 'string', short: 'c' },
         'dry-run': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
@@ -74,7 +78,8 @@ export async function runGlyphfluxCli(
     return 0
   }
   const [command, ...extra] = parsed.positionals
-  if (command !== 'build' || extra.length) {
+  const cache = command === 'cache' && extra.length === 1 && ['diff', 'sync'].includes(extra[0])
+  if (!cache && (command !== 'build' || extra.length)) {
     io.stderr(`Unknown command: ${parsed.positionals.join(' ')}`)
     io.stderr(help())
     return 1
@@ -83,8 +88,20 @@ export async function runGlyphfluxCli(
   try {
     const started = performance.now()
     const config = parsed.values.config
-    const result = await buildGlyphflux({
+    const dir = parsed.values['outline-cache']
+    const options = {
       ...(typeof config === 'string' ? { config } : {}),
+      ...(typeof dir === 'string' ? { outlineCache: dir } : {}),
+    }
+    if (cache) {
+      const sync = extra[0] === 'sync' && !parsed.values['dry-run']
+      const changes = await outlineCacheChanges(options, sync)
+      for (const line of changes) io.stdout(line)
+      io.stdout(changes.length ? changes.length + (sync ? ' updated' : ' pending') : 'Outlines up to date')
+      return 0
+    }
+    const result = await buildGlyphflux({
+      ...options,
       write: !parsed.values['dry-run'],
     })
     const root = process.cwd()

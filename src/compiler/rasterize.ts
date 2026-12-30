@@ -59,16 +59,24 @@ export function rasterizeFontMorphGlyph(
   for (let row = 0; row < height; row += 1) {
     const y = bounds.yMax - (row + 0.5) / pixelsPerEm
     const crossings = rowCrossings(glyph.contours, y)
-    let crossingIndex = 0
     let winding = 0
-    for (let column = 0; column < width; column += 1) {
-      const x = bounds.xMin + (column + 0.5) / pixelsPerEm
-      while (crossingIndex < crossings.length && crossings[crossingIndex].x <= x) {
-        winding += crossings[crossingIndex].delta
-        crossingIndex += 1
+    const start = row * width
+    let column = 0
+    for (const crossing of crossings) {
+      // Find the first covered pixel with the same center comparison as
+      // point sampling. Inverting the expression can round boundary ties.
+      let low = column
+      let high = width
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2)
+        if (crossing.x <= bounds.xMin + (mid + 0.5) / pixelsPerEm) high = mid
+        else low = mid + 1
       }
-      if (winding !== 0) data[row * width + column] = 1
+      if (winding !== 0) data.fill(1, start + column, start + low)
+      winding += crossing.delta
+      column = low
     }
+    if (winding !== 0) data.fill(1, start + column, start + width)
   }
   return { width, height, pixelsPerEm, bounds, data }
 }

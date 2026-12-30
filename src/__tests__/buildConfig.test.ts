@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { buildGlyphflux } from '../build/build'
+import { buildGlyphflux, compileGlyphflux, outlineCacheChanges } from '../build/build'
+import { runGlyphfluxCli } from '../cli'
 import { discoverGlyphfluxText } from '../build/documents'
 import { validateGlyphfluxConfig, type LoadedGlyphfluxConfig } from '../build/config'
 
@@ -91,6 +92,42 @@ describe('Glyphflux build configuration', () => {
     const result = await buildGlyphflux({ config: configPath, write: false })
     expect(result.manifests.map(({ locale }) => locale)).toEqual(['en', 'es'])
     expect(result.morphs).toBe(2)
+
+    const options = { config: configPath, outlineCache: 'glyphflux.outlines' }
+    const cache = join(root, options.outlineCache)
+    const messages: string[] = []
+    const io = { stdout: (line: string) => messages.push(line), stderr: ioError }
+    function ioError(line: string) {
+      throw new Error(line)
+    }
+    const run = (...args: string[]) => runGlyphfluxCli([...args, '-c', configPath], io)
+    expect(await run('cache', 'diff')).toBe(0)
+    expect(messages).toContain('add "Allograph"')
+    expect(await run('cache', 'sync', '--dry-run')).toBe(0)
+    await expect(readdir(cache)).rejects.toMatchObject({ code: 'ENOENT' })
+    const inMemory = await compileGlyphflux(options)
+    await expect(readdir(join(root, 'generated'))).rejects.toMatchObject({ code: 'ENOENT' })
+    await buildGlyphflux({ config: configPath })
+    for (const { locale, path } of result.manifests) {
+      expect(JSON.stringify(inMemory.get(locale)) + '\n').toBe(await readFile(path, 'utf8'))
+    }
+    const original = await readFile(result.manifests[0].path)
+    expect(await run('cache', 'sync')).toBe(0)
+    expect(await outlineCacheChanges(options)).toEqual([])
+    await buildGlyphflux(options)
+    expect((await readFile(result.manifests[0].path)).equals(original)).toBe(true)
+    const index = async () => JSON.parse(await readFile(join(cache, 'index.json'), 'utf8')).entries
+    const before = await index()
+    await writeFile(join(root, 'messages', 'es.json'), JSON.stringify({ morph: 'Nuevo' }))
+    expect(await outlineCacheChanges(options, true)).toEqual(['add "Nuevo"', 'remove "Alógrafo"'])
+    expect((await index()).Allograph).toEqual(before.Allograph)
+    expect(await readdir(cache)).not.toContain(before['Alógrafo'].file + '.br')
+    await writeFile(join(cache, before.Allograph.file + '.br'), 'bad')
+    expect(await outlineCacheChanges(options)).toEqual(['update "Allograph"'])
+    await buildGlyphflux(options)
+    expect((await readFile(result.manifests[0].path)).equals(original)).toBe(true)
+    await outlineCacheChanges(options, true)
+    expect(await outlineCacheChanges(options)).toEqual([])
   })
 
   it('discovers matching static MDX endpoint text across documents', async () => {

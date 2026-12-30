@@ -3,8 +3,13 @@ export function compareStableText(left: string, right: string) {
   return left < right ? -1 : left > right ? 1 : 0
 }
 
-function normalized(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(normalized)
+export function normalized(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    // Coordinate pairs are already canonical and dominate large manifests.
+    if (value.length === 2 && typeof value[0] === 'number' && typeof value[1] === 'number')
+      return value
+    return value.map(normalized)
+  }
   if (!value || typeof value !== 'object') return value
 
   return Object.fromEntries(

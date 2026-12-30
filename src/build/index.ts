@@ -17,6 +17,8 @@ export {
 } from './config'
 export {
   buildGlyphflux,
+  compileGlyphflux,
+  outlineCacheChanges,
   type GlyphfluxBuildOptions,
   type GlyphfluxBuildResult,
 } from './build'

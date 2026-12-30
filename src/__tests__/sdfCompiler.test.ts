@@ -209,6 +209,15 @@ describe('distance-field structural correspondence', () => {
     expect(performance.now() - started).toBeLessThan(4_000)
     expect(stableStringify(first)).toBe(stableStringify(second))
     expect(first.warpRegions.length).toBeGreaterThan(0)
+    const cached = compileSdfGlyphPair(source, target, '歴', {
+      ...options,
+      cacheRegistration(pair) {
+        expect(pair.source.distance).toEqual(first.source.distance)
+        expect(pair.target.distance).toEqual(first.target.distance)
+        return first.warpRegions
+      },
+    })
+    expect(stableStringify(cached)).toBe(stableStringify(first))
     expect(first.warpRegions.every(({ id }) => id.startsWith('auto-'))).toBe(true)
 
     expect(renderFontMorphSdfFrame(first, 0)).toEqual(Float32Array.from(first.source.distance))

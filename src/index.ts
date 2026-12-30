@@ -222,6 +222,7 @@ interface KuteMorphRuntime {
 }
 
 interface OutlineRuntime extends KuteMorphRuntime {
+  matchedContours?: Map<string, [Polygon, Polygon]>
   fonts: Record<FontRole, Font[]>
   outlineFonts: Record<FontRole, FontMorphOutlineFont[]>
 }
@@ -2208,12 +2209,17 @@ function normalizedOutline(
       // This is KUTE's expensive topology normalization and point matching.
       // It deliberately happens in canonical font space so it can be cached
       // before navigation, independently of the destination viewport/layout.
-      const kutePoints = runtime.getInterpolationPoints(
-        sourceContour.path,
-        targetContour.path,
-        MORPH_PRECISION,
-      )
-      const [sourcePoints, targetPoints] = localBoundaryCorrespondence(...kutePoints)
+      // The same positioned paths can occur in several font instances (for
+      // example, static fallback faces). Match each exact pair once per batch.
+      const key = sourceContour.path + '\0' + targetContour.path
+      let matched = runtime.matchedContours?.get(key)
+      if (!matched) {
+        matched = localBoundaryCorrespondence(
+          ...runtime.getInterpolationPoints(sourceContour.path, targetContour.path, MORPH_PRECISION),
+        )
+        runtime.matchedContours?.set(key, matched)
+      }
+      const [sourcePoints, targetPoints] = matched
       contours.push({
         depth: sourceContour.depth,
         glyphIndex,
@@ -2258,13 +2264,14 @@ export async function createFontMorphCompiler(
   // isolated so a primary-font miss cannot poison a full-stack retry.
   const compilerCache = new Map<string, NormalizedOutline>()
   return (requests: readonly FontMorphCompileRequest[]): FontMorphPreparedOutlineManifest => {
+    const batch = { ...runtime, matchedContours: new Map<string, [Polygon, Polygon]>() }
     const outlines: Record<string, FontMorphPreparedOutline> = {}
     for (const request of requests) {
       const source = { ...request.source }
       const target = { ...request.target }
       const key = outlineCacheKey(request.text, source, target)
       outlines[key] = roundedOutline(
-        normalizedOutline(request.text, source, target, runtime, compilerCache),
+        normalizedOutline(request.text, source, target, batch, compilerCache),
       )
     }
     return { version: 1, outlines }

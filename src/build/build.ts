@@ -1,6 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
-import type { FontMorphOutlineInstance, FontMorphPreparedSdfMorph } from '../index'
+import type { FontMorphOutlineInstance, FontMorphPreparedSdfManifest, FontMorphPreparedSdfMorph } from '../index'
+import { normalized } from '../contracts/stableJson'
 import { compileFontMorphManifest, fontMorphPreparedKey } from '../index'
 import {
   createSdfTextMorphCompiler,
@@ -9,6 +10,7 @@ import {
   type FontMorphFontInput,
   type FontMorphSerializedSdfGlyphPair,
   type FontMorphSdfGlyphPair,
+  type FontMorphSdfCompileOptions,
 } from '../compiler'
 import { createHarfBuzzRunShaper } from '../compiler/harfbuzz'
 import type {
@@ -18,6 +20,7 @@ import type {
   LoadedGlyphfluxConfig,
 } from './config'
 import { loadGlyphfluxConfig } from './config'
+import { planOutlines } from './cache'
 import { discoverGlyphfluxText } from './documents'
 
 interface FontSource {
@@ -57,6 +60,9 @@ interface SelectedFont extends FontSource {
 }
 
 export interface GlyphfluxBuildOptions {
+  /** Read verified, precomputed outlines when available. */
+  outlineCache?: string
+  cacheRegistration?: FontMorphSdfCompileOptions['cacheRegistration']
   config?: string
   cwd?: string
   write?: boolean
@@ -286,7 +292,7 @@ function outputPath(pattern: string, locale: string, root: string) {
   return resolve(root, pattern.replaceAll('[locale]', locale))
 }
 
-export async function buildGlyphflux(options: GlyphfluxBuildOptions = {}): Promise<GlyphfluxBuildResult> {
+async function prepare(options: GlyphfluxBuildOptions) {
   const loaded = await loadGlyphfluxConfig(options.config, options.cwd)
   const write = options.write !== false
   const discovered = await discoverGlyphfluxText(loaded)
@@ -306,10 +312,29 @@ export async function buildGlyphflux(options: GlyphfluxBuildOptions = {}): Promi
       request,
     ]),
   )
-  const outlines = await compileFontMorphManifest(
-    buffers,
-    [...uniqueRequests.values()].map(({ text, source, target }) => ({ text, source, target })),
-  )
+  const requestsForOutlines = [...uniqueRequests.values()].map(({ text, source, target }) => ({
+    text, source, target,
+  }))
+  return { loaded, write, discovered, localeTexts, sources, buffers, uniqueRequests, requestsForOutlines }
+}
+
+export async function outlineCacheChanges(
+  options: Pick<GlyphfluxBuildOptions, 'config' | 'cwd' | 'outlineCache'>,
+  sync = false,
+) {
+  const { loaded, buffers, requestsForOutlines } = await prepare(options)
+  const dir = resolve(loaded.root, options.outlineCache ?? 'glyphflux.outlines')
+  const plan = await planOutlines(dir, buffers, requestsForOutlines)
+  if (sync) await plan.compile(true)
+  return plan.changes
+}
+
+async function compile(options: GlyphfluxBuildOptions) {
+  const { loaded, write, discovered, localeTexts, sources, buffers, uniqueRequests, requestsForOutlines } =
+    await prepare(options)
+  const outlines = options.outlineCache
+    ? await (await planOutlines(resolve(loaded.root, options.outlineCache), buffers, requestsForOutlines)).compile(false)
+    : await compileFontMorphManifest(buffers, requestsForOutlines)
 
   const plans: CompilePlan[] = [...uniqueRequests.values()]
     .map((request) => {
@@ -338,6 +363,7 @@ export async function buildGlyphflux(options: GlyphfluxBuildOptions = {}): Promi
     if (!compiler) {
       compiler = createSdfTextMorphCompiler(plan.sourceFont.input, plan.targetFont.input, {
         ...loaded.config.compiler,
+        cacheRegistration: options.cacheRegistration,
         shaper,
       })
       compilers.set(plan.groupKey, compiler)
@@ -360,7 +386,7 @@ export async function buildGlyphflux(options: GlyphfluxBuildOptions = {}): Promi
     }
   }
 
-  const manifests: GlyphfluxBuildResult['manifests'] = []
+  const byLocale = new Map<string, FontMorphPreparedSdfManifest>()
   for (const { locale, texts } of localeTexts) {
     const localeText = new Set(texts)
     const manifestOutlines = Object.fromEntries(
@@ -369,12 +395,26 @@ export async function buildGlyphflux(options: GlyphfluxBuildOptions = {}): Promi
     const localeSdfMorphs = Object.fromEntries(
       Object.entries(sdfMorphs).filter(([key]) => localeText.has(JSON.parse(key)[0])),
     )
-    const path = outputPath(loaded.config.output.manifests, locale, loaded.root)
-    const contents = `${stableStringify({
+    byLocale.set(locale, normalized({
       version: 2,
       outlines: manifestOutlines,
       sdfMorphs: localeSdfMorphs,
-    })}\n`
+    }) as FontMorphPreparedSdfManifest)
+  }
+  return { loaded, write, discovered, localeTexts, byLocale, morphs: plans.length }
+}
+
+/** Compile canonical manifests without serializing or writing output files. */
+export async function compileGlyphflux(options: Omit<GlyphfluxBuildOptions, 'write'> = {}) {
+  return (await compile(options)).byLocale
+}
+
+export async function buildGlyphflux(options: GlyphfluxBuildOptions = {}): Promise<GlyphfluxBuildResult> {
+  const { loaded, write, discovered, localeTexts, byLocale, morphs } = await compile(options)
+  const manifests: GlyphfluxBuildResult['manifests'] = []
+  for (const [locale, manifest] of byLocale) {
+    const path = outputPath(loaded.config.output.manifests, locale, loaded.root)
+    const contents = `${JSON.stringify(manifest)}\n`
     manifests.push({
       locale,
       path,
@@ -402,7 +442,7 @@ export async function buildGlyphflux(options: GlyphfluxBuildOptions = {}): Promi
     documents: discovered.files,
     locales: localeTexts.map(({ locale }) => locale),
     sourceTexts: discovered.sources,
-    morphs: plans.length,
+    morphs,
     manifests,
     ...(runtimeModule ? { runtimeModule } : {}),
   }

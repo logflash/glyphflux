@@ -30,6 +30,13 @@ export interface FontMorphSdfCompileOptions {
   texturePadding?: number
   /** Optional deterministic shaper, such as HarfBuzz, for complex scripts. */
   shaper?: FontMorphRunShaper
+  /** Optional build-time memoization. On a miss, call compute and cache its result.
+   * Invalidate entries on compiler changes or changes to either distance field,
+   * size or maximumDistance. Treat all inputs and returned regions as immutable. */
+  cacheRegistration?: (
+    pair: Readonly<FontMorphSdfGlyphPair>,
+    compute: () => FontMorphSdfGlyphPair['warpRegions'],
+  ) => FontMorphSdfGlyphPair['warpRegions']
 }
 
 export type FontMorphSdfTextRequest = Omit<FontMorphShapeRequest, 'fontInstanceId'>
@@ -41,6 +48,7 @@ export interface FontMorphSdfTextCompiler {
 }
 
 interface ResolvedSdfCompileOptions {
+  cacheRegistration?: FontMorphSdfCompileOptions['cacheRegistration']
   size: number
   pixelsPerEm: number
   maximumDistance: number
@@ -204,7 +212,14 @@ function resolvedOptions(options: FontMorphSdfCompileOptions): ResolvedSdfCompil
   if (!Number.isFinite(maximumDistance) || maximumDistance <= 0 || maximumDistance > 0xffff) {
     throw new RangeError('Glyphflux maximum distance must be positive')
   }
-  return { size, pixelsPerEm, maximumDistance, supersampling, texturePadding }
+  return {
+    size,
+    pixelsPerEm,
+    maximumDistance,
+    supersampling,
+    texturePadding,
+    cacheRegistration: options.cacheRegistration,
+  }
 }
 
 function compilePair(
@@ -223,7 +238,9 @@ function compilePair(
     source,
     target,
   }
-  pair.warpRegions = discoverSdfWarpRegions(pair)
+  pair.warpRegions = options.cacheRegistration
+    ? options.cacheRegistration(pair, () => discoverSdfWarpRegions(pair))
+    : discoverSdfWarpRegions(pair)
   return pair
 }
 

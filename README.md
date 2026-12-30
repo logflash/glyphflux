@@ -82,6 +82,28 @@ The CLI rejects unmatched endpoints, missing translations, unsupported glyphs,
 and invalid font instances. Identical inputs produce byte-stable manifests;
 unknown runtime text can use the optional worker fallback.
 
+### Reusing outlines
+
+For projects with many titles, keep a lossless outline cache alongside the config.
+Edit the titles or catalogs as usual, then run:
+
+```sh
+glyphflux cache diff
+glyphflux cache sync
+glyphflux build --outline-cache glyphflux.outlines
+```
+
+`diff` lists changes without compiling. `sync` compiles changed titles, verifies
+the compressed outlines and removes obsolete entries. Commit the directory to
+reuse it on a cold CI build. Each title has its own file, shared across locales.
+Font or compiler changes can invalidate every title. A build reads the cache
+without modifying it and compiles any missing or stale outlines normally.
+Use `--outline-cache <dir>` with all three commands to choose another directory.
+
+Custom bundlers can call `await compileGlyphflux(options)` from
+`glyphflux/build` to get a map of locale names to prepared manifests in memory.
+It accepts the same options as `buildGlyphflux` except `write` and emits no files.
+
 Configure Glyphflux during client startup and return the generated manifest
 from `loadPreparedOutlines`. One compiled direction supports both directions:
 
