@@ -1,5 +1,11 @@
 # glyphflux
 
+## 0.4.0
+
+### Minor Changes
+
+- 23e5e01: Add `glyphflux cache diff` and `glyphflux cache sync` to manage losslessly compressed outlines by title. Reuse them with `--outline-cache`, compile manifests in memory with `compileGlyphflux()`, and cache glyph alignment results with the `cacheRegistration` hook.
+
 ## 0.3.2
 
 ### Patch Changes
