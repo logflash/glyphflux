@@ -1,5 +1,11 @@
 # glyphflux
 
+## 0.5.1
+
+### Patch Changes
+
+- 0f91797: Keep morphs aligned with the page while scrolling, including when a worker frame is delayed or a transition reverses.
+
 ## 0.5.0
 
 ### Minor Changes
