@@ -53,17 +53,18 @@ describe('Glyphflux build configuration', () => {
   })
 
   it('ignores unrelated rich catalog entries while resolving selected string messages', async () => {
+    // This exercises several real rebuilds. Keep the fixture small and accented.
     const root = await mkdtemp(join(tmpdir(), 'glyphflux-config-'))
     temporaryDirectories.push(root)
     await mkdir(join(root, 'messages'))
     await Promise.all([
       writeFile(
         join(root, 'messages', 'en.json'),
-        JSON.stringify({ morph: 'Allograph', rich: [{ t: 'span', c: 'Other content' }] }),
+        JSON.stringify({ morph: 'Tea', rich: [{ t: 'span', c: 'Other content' }] }),
       ),
       writeFile(
         join(root, 'messages', 'es.json'),
-        JSON.stringify({ morph: 'Alógrafo', rich: [{ t: 'span', c: 'Otro contenido' }] }),
+        JSON.stringify({ morph: 'Té', rich: [{ t: 'span', c: 'Otro contenido' }] }),
       ),
     ])
     const configPath = join(root, 'glyphflux.config.json')
@@ -73,7 +74,7 @@ describe('Glyphflux build configuration', () => {
         defaultLocale: 'en',
         locales: ['es'],
         catalogs: { path: 'messages/[locale].json' },
-        texts: ['Allograph'],
+        texts: ['Tea'],
         fonts: {
           sans: [resolve(packageRoot, 'demo/public/fonts/ibm-plex-sans-400-outline.ttf')],
           serif: [resolve(packageRoot, 'demo/public/fonts/source-serif-4-600-outline.ttf')],
@@ -102,7 +103,7 @@ describe('Glyphflux build configuration', () => {
     }
     const run = (...args: string[]) => runGlyphfluxCli([...args, '-c', configPath], io)
     expect(await run('cache', 'diff')).toBe(0)
-    expect(messages).toContain('add "Allograph"')
+    expect(messages).toContain('add "Tea"')
     expect(await run('cache', 'sync', '--dry-run')).toBe(0)
     await expect(readdir(cache)).rejects.toMatchObject({ code: 'ENOENT' })
     const inMemory = await compileGlyphflux(options)
@@ -118,12 +119,12 @@ describe('Glyphflux build configuration', () => {
     expect((await readFile(result.manifests[0].path)).equals(original)).toBe(true)
     const index = async () => JSON.parse(await readFile(join(cache, 'index.json'), 'utf8')).entries
     const before = await index()
-    await writeFile(join(root, 'messages', 'es.json'), JSON.stringify({ morph: 'Nuevo' }))
-    expect(await outlineCacheChanges(options, true)).toEqual(['add "Nuevo"', 'remove "Alógrafo"'])
-    expect((await index()).Allograph).toEqual(before.Allograph)
-    expect(await readdir(cache)).not.toContain(before['Alógrafo'].file + '.br')
-    await writeFile(join(cache, before.Allograph.file + '.br'), 'bad')
-    expect(await outlineCacheChanges(options)).toEqual(['update "Allograph"'])
+    await writeFile(join(root, 'messages', 'es.json'), JSON.stringify({ morph: 'Sol' }))
+    expect(await outlineCacheChanges(options, true)).toEqual(['add "Sol"', 'remove "Té"'])
+    expect((await index()).Tea).toEqual(before.Tea)
+    expect(await readdir(cache)).not.toContain(before['Té'].file + '.br')
+    await writeFile(join(cache, before.Tea.file + '.br'), 'bad')
+    expect(await outlineCacheChanges(options)).toEqual(['update "Tea"'])
     await buildGlyphflux(options)
     expect((await readFile(result.manifests[0].path)).equals(original)).toBe(true)
     await outlineCacheChanges(options, true)

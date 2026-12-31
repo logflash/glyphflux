@@ -211,6 +211,30 @@ if (frame) {
 }
 ```
 
+## Worker rendering
+
+For live transitions, `compactSdfLayer: true` limits the canvas to the moving
+glyphs and their edge masks. It works with or without a worker.
+
+Applications that manage their own worker can import `decodeBase64`,
+`calibrate`, and `createPainter` from `glyphflux/worker`. The main thread
+still measures the text and controls timing. The optional hooks on
+`configureFontMorph` let the worker handle the pixel work.
+
+- `loadPreparedOutlines` accepts SDF manifests with decoded `Uint8Array`
+  distance fields, as well as the usual base64 strings.
+- `calibrateSdf` sends a native text sample to the worker. Call
+  `calibrate(request, (w, h) => new OffscreenCanvas(w, h))` there.
+- `createSdfPainter` receives the glyph fields once per session. In the worker,
+  call `createPainter(fields, size => new OffscreenCanvas(size, size))` once,
+  then call the returned function with a clear 2D context and each frame
+  request. Return the resulting `ImageBitmap` from the hook's async `paint`
+  method. Glyphflux closes each bitmap, including superseded frames.
+  Release the worker's session resources in `dispose`.
+
+Omit these hooks to use synchronous rendering. Returning `undefined` from
+calibration or painting falls back to the local renderer.
+
 ## Local demo
 
 From this repository, install dependencies, build the package, and run the

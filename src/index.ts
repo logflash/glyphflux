@@ -4,8 +4,9 @@
 import type { Font, PathCommand, RenderOptions } from 'opentype.js'
 import type { FontMorphCompiledRun } from './contracts/font'
 import type { FontMorphSdfGlyphPair, FontMorphSerializedSdfGlyphPair } from './contracts/sdf'
-import { fontMorphSdfCoverageRamp, renderFontMorphSdfAlphaFrame } from './sdf-runtime'
-import { adjustedAlpha, coverageMasks, edgeGain } from './coverage'
+import { createPainter, type BackgroundPainter, type Fields } from './paint'
+import { adjustedAlpha } from './coverage'
+import { calibrate, type RasterRequest, type RasterResult } from './raster'
 import { decodeBase64 } from './base64'
 import {
   DEFAULT_FONT_MORPH_DURATION_MS,
@@ -81,6 +82,11 @@ interface FontMorphOutlineFont {
   }
 }
 export interface FontMorphConfiguration {
+  /** Optional background calibration for live navigation. Synchronous sessions use local pixels. */
+  calibrateSdf?: (request: RasterRequest) => Promise<RasterResult | undefined>
+  createSdfPainter?: (fields: Fields) => BackgroundPainter | undefined
+  /** Limit the SDF overlay to the transformed textures and calibration masks. */
+  compactSdfLayer?: boolean
   /** Outline-font URLs, ordered from the primary face to glyph fallbacks. */
   fontFiles: Record<FontMorphFontRole, readonly string[]>
   /** Class placed on the document root while a nested capture viewport is active. */
@@ -105,7 +111,7 @@ export interface FontMorphConfiguration {
   loadPreparedOutlines?: (
     text: string,
     request?: FontMorphPreparedLoadRequest,
-  ) => Promise<FontMorphPreparedManifest | undefined> | FontMorphPreparedManifest | undefined
+  ) => Promise<LoadedManifest | undefined> | LoadedManifest | undefined
   /**
    * Creates the optional compiler worker used when a string is not present in
    * build-generated data. Without one, the backwards-compatible fallback is
@@ -287,21 +293,29 @@ export interface FontMorphPreparedOutlineManifest {
   outlines: Record<string, FontMorphPreparedOutline>
 }
 
-export interface FontMorphPreparedSdfMorph {
+export interface FontMorphPreparedSdfMorph<Pair = FontMorphSerializedSdfGlyphPair> {
   sourceRun: FontMorphCompiledRun
   targetRun: FontMorphCompiledRun
-  glyphs: Record<string, FontMorphSerializedSdfGlyphPair>
+  glyphs: Record<string, Pair>
 }
 
-export interface FontMorphPreparedSdfManifest {
+export interface FontMorphPreparedSdfManifest<Pair = FontMorphSerializedSdfGlyphPair> {
   version: 2
   outlines: Record<string, FontMorphPreparedOutline>
-  sdfMorphs: Record<string, FontMorphPreparedSdfMorph>
+  sdfMorphs: Record<string, FontMorphPreparedSdfMorph<Pair>>
 }
 
 export type FontMorphPreparedManifest =
   | FontMorphPreparedOutlineManifest
   | FontMorphPreparedSdfManifest
+
+/** A loader may decode the distance fields in a worker and transfer the bytes. */
+export type FontMorphDecodedSdfManifest = FontMorphPreparedSdfManifest<FontMorphSdfGlyphPair>
+
+export type FontMorphLoadedSdfManifest = FontMorphPreparedSdfManifest<
+  FontMorphSerializedSdfGlyphPair | FontMorphSdfGlyphPair
+>
+type LoadedManifest = FontMorphPreparedOutlineManifest | FontMorphLoadedSdfManifest
 
 export interface FontMorphCompileRequest {
   text: string
@@ -339,9 +353,7 @@ interface PreparedSdfMorph {
   source: GlyphEndpoint
   target: GlyphEndpoint
   data: PreparedSdfData
-  glyphCanvases: Map<string, HTMLCanvasElement>
-  glyphImages: Map<string, ImageData>
-  frames: Map<string, Uint8ClampedArray<ArrayBufferLike>>
+  paint?: ReturnType<typeof createPainter>
   rasterAlignments: Partial<Record<'source' | 'target', SdfRasterAlignment>>
   overlayRoot?: HTMLElement
 }
@@ -361,6 +373,7 @@ interface SdfRasterAlignment {
 type RenderedMorph = PreparedMorph | PreparedSdfMorph
 
 interface FontMorphRenderSession {
+  liveSdf?: PreparedSdfMorph
   readonly element: SVGSVGElement | HTMLCanvasElement
   readonly renderer: RenderedMorph['renderer']
   readonly available: boolean
@@ -401,6 +414,8 @@ interface EndpointVisibilityLock {
 }
 
 interface ActiveMorph {
+  sourceReady?: Promise<void>
+  painter?: BackgroundPainter
   lastFrame?: { rect: Rect; progress: number }
   key: string
   retarget?: (destination: GlyphEndpoint) => void
@@ -428,7 +443,12 @@ const browserBaselineCache = new WeakMap<
   { signature: string; baselineToHeight: number }
 >()
 const syntheticBaselineCache = new WeakMap<Document, Map<string, number>>()
-let sdfRasterAlignmentCache = new WeakMap<Document, Map<string, SdfRasterAlignment>>()
+interface CachedAlignment {
+  run: FontMorphCompiledRun
+  result: SdfRasterAlignment
+  pixels: number
+}
+let sdfRasterAlignmentCache = new WeakMap<Document, Map<string, CachedAlignment>>()
 const endpointVisibilityLocks = new WeakMap<HTMLElement, EndpointVisibilityLock>()
 
 export const FONT_MORPH_RECORD_EVENT = 'font-morph:record'
@@ -452,6 +472,9 @@ let nextMaskId = 0
 /** Configure the two outline-font families used by subsequent preparations. */
 export function configureFontMorph(options: FontMorphConfiguration) {
   configuration = {
+    compactSdfLayer: options.compactSdfLayer,
+    calibrateSdf: options.calibrateSdf,
+    createSdfPainter: options.createSdfPainter,
     fontFiles: {
       sans: [...options.fontFiles.sans],
       serif: [...options.fontFiles.serif],
@@ -567,6 +590,23 @@ function logicalRect(rect: Rect, frame: CaptureFrame): Rect {
   }
 }
 
+// A route may be fetching unrelated faces (e.g. a Japanese body font).
+// Only changes to this run's font readiness invalidate its calibration.
+function fontReadiness(
+  doc: Document,
+  style: Pick<GlyphStyle, 'fontStyle' | 'fontWeight' | 'fontFamily'>,
+  size: number,
+  text: string,
+) {
+  if (doc.fonts?.status !== 'loading') return doc.fonts?.status
+  try {
+    const font = `${style.fontStyle} ${style.fontWeight} ${size}px ${style.fontFamily}`
+    return doc.fonts.check(font, text) ? 'loaded' : 'loading'
+  } catch {
+    return doc.fonts.status
+  }
+}
+
 function browserTextBaseline(
   ownerDocument: Document,
   text: string,
@@ -587,7 +627,7 @@ function browserTextBaseline(
       size,
       lineHeight,
       bounds.height,
-      ownerDocument.fonts?.status,
+      fontReadiness(ownerDocument, style, size, text),
     ].join('|')
     const cached = browserBaselineCache.get(element)
     if (cached?.signature === signature) return cached.baselineToHeight * lineHeight
@@ -630,7 +670,7 @@ function browserTextBaseline(
       style.direction,
       size,
       lineHeight,
-      ownerDocument.fonts?.status,
+      fontReadiness(ownerDocument, style, size, text),
     ].join('|')
     let documentCache = syntheticBaselineCache.get(ownerDocument)
     if (!documentCache) {
@@ -2314,7 +2354,13 @@ function cachedNormalizedOutline(
   return normalized
 }
 
-function registerPreparedManifest(manifest: FontMorphPreparedManifest | undefined) {
+function decodedEndpoint(endpoint: FontMorphSdfGlyphPair['source'] | FontMorphSerializedSdfGlyphPair['source']) {
+  if ('distance' in endpoint) return endpoint
+  const { distanceBase64, ...metrics } = endpoint
+  return { ...metrics, distance: decodeBase64(distanceBase64) }
+}
+
+function registerPreparedManifest(manifest: LoadedManifest | undefined) {
   if (!manifest || (manifest.version !== 1 && manifest.version !== 2)) return
   for (const [key, outline] of Object.entries(manifest.outlines)) {
     normalizedOutlineCache.set(key, outline)
@@ -2328,18 +2374,10 @@ function registerPreparedManifest(manifest: FontMorphPreparedManifest | undefine
       sourceRun: morph.sourceRun,
       targetRun: morph.targetRun,
       glyphs: Object.fromEntries(
-        Object.entries(morph.glyphs).map(([unicode, glyph]) => {
-          const { distanceBase64: sourceDistance, ...source } = glyph.source
-          const { distanceBase64: targetDistance, ...target } = glyph.target
-          return [
-            unicode,
-            {
-              ...glyph,
-              source: { ...source, distance: decodeBase64(sourceDistance) },
-              target: { ...target, distance: decodeBase64(targetDistance) },
-            },
-          ]
-        }),
+        Object.entries(morph.glyphs).map(([unicode, glyph]) => [
+          unicode,
+          { ...glyph, source: decodedEndpoint(glyph.source), target: decodedEndpoint(glyph.target) },
+        ]),
       ),
     })
   }
@@ -2558,6 +2596,10 @@ export async function prepareFontMorph(key?: string): Promise<void> {
   const endpoint = key ? findEndpointElement(key) : undefined
   const captured = endpoint ? captureEndpoint(endpoint) : null
   if (!captured) return Promise.resolve()
+  await prepareCaptured(captured)
+}
+
+async function prepareCaptured(captured: GlyphEndpoint) {
   const targetRole: FontRole = captured.style.fontRole === 'sans' ? 'serif' : 'sans'
   const source = outlineInstance(captured)
   const target = counterpartOutlineInstance(
@@ -2567,6 +2609,7 @@ export async function prepareFontMorph(key?: string): Promise<void> {
   )
   const prepared = await resolvePreparedSdf(captured.text, source, target)
   if (!prepared) await resolveNormalizedOutline(captured.text, source, target)
+  return prepared
 }
 
 function updateOutlinePaintBounds(layer: SVGSVGElement, contours: ContourTemplate[]) {
@@ -2674,9 +2717,6 @@ function mountPreparedSdf(
     source,
     target,
     data,
-    glyphCanvases: new Map(),
-    glyphImages: new Map(),
-    frames: new Map(),
     rasterAlignments: {},
     overlayRoot,
   }
@@ -2819,100 +2859,38 @@ function applyEndpointCanvasTextStyle(
   context.wordSpacing = `${(style.wordSpacingEm ?? 0) * size}px`
 }
 
-function alphaRowProjection({ data: pixels, width, height }: ImageData) {
-  const projection = new Float64Array(height)
-  for (let index = 0; index < pixels.length / 4; index += 1) {
-    projection[Math.floor(index / width)] += pixels[index * 4 + 3]
-  }
-  return projection
-}
+type Calibration = Pick<PreparedSdfMorph, 'data' | 'rasterAlignments'> & { layer: Element }
 
-function normalizedProjection(projection: Float64Array) {
-  let mass = 0
-  for (const value of projection) mass += value
-  if (mass <= 0) return null
-  return Float64Array.from(projection, (value) => value / mass)
-}
-
-function projectionCenter(projection: Float64Array) {
-  let mass = 0
-  let moment = 0
-  for (let index = 0; index < projection.length; index += 1) {
-    mass += projection[index]
-    moment += projection[index] * index
-  }
-  return mass > 0 ? moment / mass : null
-}
-
-function sampleProjection(projection: Float64Array, position: number) {
-  const lower = Math.floor(position)
-  const fraction = position - lower
-  const left = lower >= 0 && lower < projection.length ? projection[lower] : 0
-  const right = lower + 1 >= 0 && lower + 1 < projection.length ? projection[lower + 1] : 0
-  return interpolate(left, right, fraction)
-}
-
-/**
- * Matches the generated endpoint's vertical coverage to the browser's native
- * font rasterizer. CSS baselines align line boxes, but Canvas/SDF and DOM text
- * can choose adjacent device-pixel rows for the same outline. Matching their
- * normalized row profiles removes that platform- and DPR-dependent handoff.
- */
-function matchedVerticalRasterOffset(
-  nativeProjection: Float64Array,
-  sdfProjection: Float64Array,
-  ratio: number,
+async function warmAlignment(
+  prepared: Calibration,
+  endpoint: GlyphEndpoint,
+  side: 'source' | 'target',
+  frame: CaptureFrame,
 ) {
-  const native = normalizedProjection(nativeProjection)
-  const sdf = normalizedProjection(sdfProjection)
-  if (!native || !sdf) return 0
-  const nativeCenter = projectionCenter(native)
-  const sdfCenter = projectionCenter(sdf)
-  if (nativeCenter === null || sdfCenter === null) return 0
-
-  const centerDelta = nativeCenter - sdfCenter
-  const maximumShift = Math.max(2, ratio * 2)
-  const minimum = Math.max(-maximumShift, centerDelta - ratio)
-  const maximum = Math.min(maximumShift, centerDelta + ratio)
-  const step = 0.125
-  let bestShift = Math.max(minimum, Math.min(maximum, centerDelta))
-  let bestScore = Number.POSITIVE_INFINITY
-  for (let shift = minimum; shift <= maximum + step / 2; shift += step) {
-    let score = 0
-    for (let row = 0; row < native.length; row += 1) {
-      const difference = native[row] - sampleProjection(sdf, row - shift)
-      score += difference * difference
-    }
-    // Row profiles can contain nearly symmetric plateaus. Prefer the shift
-    // whose centroid also converges when two candidates are visually equal.
-    score += Math.abs(sdfCenter + shift - nativeCenter) * 1e-7
-    if (
-      score < bestScore - 1e-12 ||
-      (Math.abs(score - bestScore) <= 1e-12 &&
-        Math.abs(shift - centerDelta) < Math.abs(bestShift - centerDelta))
-    ) {
-      bestScore = score
-      bestShift = shift
-    }
-  }
-  return bestShift / ratio
+  const offload = configuration.calibrateSdf
+  if (!offload) return
+  const run = side === 'source' ? prepared.data.sourceRun : prepared.data.targetRun
+  const ratio = Math.min(3, prepared.layer.ownerDocument.defaultView?.devicePixelRatio || 1)
+  const job = prepareAlignment(prepared, endpoint, run, side, frame, ratio)
+  if (!('request' in job)) return
+  const result = await offload(job.request).catch(() => undefined)
+  job.finish(result ?? calibrate(job.request, job.create))
 }
 
-function sdfRasterAlignment(
-  prepared: PreparedSdfMorph,
+function prepareAlignment(
+  prepared: Calibration,
   endpoint: GlyphEndpoint,
   run: FontMorphCompiledRun,
   side: 'source' | 'target',
   frame: CaptureFrame,
   ratio: number,
-): SdfRasterAlignment {
+) {
   const signature = JSON.stringify({
-    side,
     text: endpoint.text,
     rect: endpoint.rect,
     style: endpoint.style,
     instance: endpoint.outlineInstance,
-    fonts: prepared.layer.ownerDocument.fonts?.status,
+    fonts: fontReadiness(prepared.layer.ownerDocument, endpoint.style, fontSize(endpoint), endpoint.text),
     frame,
     ratio,
   })
@@ -2926,9 +2904,10 @@ function sdfRasterAlignment(
     sdfRasterAlignmentCache.set(ownerDocument, documentCache)
   }
   const shared = documentCache.get(signature)
-  if (shared) {
-    prepared.rasterAlignments[side] = shared
-    return shared
+  // A reverse traversal reuses the exact compiled run on the opposite side.
+  if (shared?.run === run) {
+    prepared.rasterAlignments[side] = shared.result
+    return shared.result
   }
   const baselineCorrection = sdfBaselineCorrection(endpoint, run, prepared.data.glyphs, side)
   const screenFontSize =
@@ -2944,18 +2923,15 @@ function sdfRasterAlignment(
   const originTop = Math.floor((endpointTop - padding) * ratio) / ratio
   const pixelWidth = Math.max(1, Math.ceil((endpointWidth + padding * 2) * ratio))
   const pixelHeight = Math.max(1, Math.ceil((endpointHeight + padding * 2) * ratio))
-  const createMask = () => {
+  const create = (width: number, height: number) => {
     const canvas = ownerDocument.createElement('canvas')
-    canvas.width = pixelWidth
-    canvas.height = pixelHeight
+    canvas.width = width
+    canvas.height = height
     return canvas
   }
-  const nativeMask = createMask()
+  const nativeMask = create(pixelWidth, pixelHeight)
   const nativeContext = nativeMask.getContext('2d', { willReadFrequently: true })
-  const sdfMask = createMask()
-  const sdfContext = sdfMask.getContext('2d', { willReadFrequently: true })
-  if (!nativeContext || !sdfContext) return { signature, baseline: baselineCorrection, gain: 0 }
-
+  if (!nativeContext) return { signature, baseline: baselineCorrection, gain: 0 }
   nativeContext.setTransform(ratio, 0, 0, ratio, 0, 0)
   applyEndpointCanvasTextStyle(nativeContext, endpoint, screenFontSize)
   // Text rasterizers can change edge coverage with foreground luminance.
@@ -2969,118 +2945,66 @@ function sdfRasterAlignment(
     endpointBaseline - originTop,
   )
 
-  sdfContext.setTransform(ratio, 0, 0, ratio, 0, 0)
-  sdfContext.imageSmoothingEnabled = true
-  const glyphCanvases = new Map<string, HTMLCanvasElement>()
-  const glyphMasks = new Map<CanvasRenderingContext2D, ImageData>()
-  const drawRun = (baseline: number) => {
-    sdfContext.clearRect(0, 0, pixelWidth / ratio, pixelHeight / ratio)
-    for (let index = 0; index < run.glyphs.length; index += 1) {
-      const glyph = run.glyphs[index]
-      const glyphKey = glyph.key ?? glyph.unicode
-      const compiled = prepared.data.glyphs[glyphKey] ?? prepared.data.glyphs[glyph.unicode]
-      if (!compiled) continue
-      const box = sdfGlyphBox(
-        endpoint,
-        run,
-        glyph,
-        compiled[side],
-        index,
-        baseline,
-      )
-      let glyphCanvas = glyphCanvases.get(glyphKey)
-      if (!glyphCanvas) {
-        const alpha = renderFontMorphSdfAlphaFrame(compiled, side === 'source' ? 0 : 1, undefined, {
-          coverageRamp: fontMorphSdfCoverageRamp(
-            compiled,
-            box.width * frame.screen.width,
-            box.height * frame.screen.height,
-            ratio,
-          ),
-        })
-        glyphCanvas = ownerDocument.createElement('canvas')
-        glyphCanvas.width = compiled.size
-        glyphCanvas.height = compiled.size
-        const glyphContext = glyphCanvas.getContext('2d')
-        if (!glyphContext) continue
-        const image = glyphContext.createImageData(compiled.size, compiled.size)
-        for (let pixel = 0; pixel < alpha.length; pixel += 1) {
-          image.data[pixel * 4 + 3] = alpha[pixel]
-        }
-        glyphContext.putImageData(image, 0, 0)
-        glyphMasks.set(glyphContext, image)
-        glyphCanvases.set(glyphKey, glyphCanvas)
+  const glyphs: RasterRequest['glyphs'] = []
+  for (const [index, glyph] of run.glyphs.entries()) {
+    const glyphKey = glyph.key ?? glyph.unicode
+    const compiled = prepared.data.glyphs[glyphKey] ?? prepared.data.glyphs[glyph.unicode]
+    if (!compiled) continue
+    const box = sdfGlyphBox(endpoint, run, glyph, compiled[side], index, baselineCorrection)
+    glyphs.push({
+      glyphKey, compiled,
+      left: box.left * frame.screen.width - originLeft,
+      top: box.top * frame.screen.height - originTop,
+      width: box.width * frame.screen.width,
+      height: box.height * frame.screen.height,
+    })
+  }
+  const request: RasterRequest = {
+    native: nativeContext.getImageData(0, 0, pixelWidth, pixelHeight),
+    side, ratio, glyphs, color: endpoint.style.color,
+    matchesAdvance: Math.abs(nativeContext.measureText(endpoint.text).width - endpointWidth) * ratio <= 0.5,
+  }
+  const finish = ({ verticalOffset, gain, masks }: RasterResult) => {
+    const result: SdfRasterAlignment = {
+      signature, baseline: baselineCorrection + verticalOffset / frame.screen.height, gain,
+    }
+    if (masks) {
+      const sdfMask = create(pixelWidth, pixelHeight)
+      nativeContext.putImageData(masks.add, 0, 0)
+      sdfMask.getContext('2d')?.putImageData(masks.remove, 0, 0)
+      result.coverage = { add: nativeMask, remove: sdfMask, left: originLeft - endpointLeft, top: originTop - endpointTop }
+    }
+    prepared.rasterAlignments[side] = result
+    // Keep the same total mask budget even when a single high-DPR title
+    // exceeds the old per-entry limit. No retained masks for untrusted runs.
+    const budget = 16 * 65536
+    const pixels = masks ? pixelWidth * pixelHeight : 0
+    if (documentCache && pixels <= budget) {
+      documentCache.delete(signature)
+      let total = pixels
+      for (const entry of documentCache.values()) total += entry.pixels
+      for (const [key, entry] of documentCache) {
+        if (total <= budget && documentCache.size < 16) break
+        total -= entry.pixels
+        documentCache.delete(key)
       }
-      sdfContext.drawImage(
-        glyphCanvas,
-        box.left * frame.screen.width - originLeft,
-        box.top * frame.screen.height - originTop,
-        box.width * frame.screen.width,
-        box.height * frame.screen.height,
-      )
+      documentCache.set(signature, { run, result, pixels })
     }
+    return result
   }
-  drawRun(baselineCorrection)
-  const native = nativeContext.getImageData(0, 0, pixelWidth, pixelHeight)
-  let generated = sdfContext.getImageData(0, 0, pixelWidth, pixelHeight)
-  const nativeRows = alphaRowProjection(native)
-  const generatedRows = alphaRowProjection(generated)
-  const verticalOffset = matchedVerticalRasterOffset(nativeRows, generatedRows, ratio)
-  const correctedBaseline = baselineCorrection + verticalOffset / frame.screen.height
-  // Canvas cannot express every CSS variation axis (notably explicit opsz).
-  // Only trust its pixels if the advance matches the measured DOM run.
-  const advance = nativeContext.measureText(endpoint.text).width
-  if (
-    Math.abs(advance - endpointWidth) * ratio > 0.5 ||
-    !nativeRows.some(Boolean) ||
-    !generatedRows.some(Boolean)
-  ) {
-    const alignment = { signature, baseline: correctedBaseline, gain: 0 }
-    prepared.rasterAlignments[side] = alignment
-    return alignment
-  }
-  const gain = edgeGain(native.data, generated.data)
-  // Measure residuals at the same weight and placement as the visible run.
-  if (gain !== 0 || verticalOffset !== 0) {
-    const corrected = new Uint8ClampedArray(256)
-    for (let i = 0; i < corrected.length; i++) corrected[i] = adjustedAlpha(i, gain)
-    for (const [context, image] of glyphMasks) {
-      const pixels = image.data
-      for (let i = 3; i < pixels.length; i += 4) pixels[i] = corrected[pixels[i]]
-      context.putImageData(image, 0, 0)
-    }
-    drawRun(correctedBaseline)
-    generated = sdfContext.getImageData(0, 0, pixelWidth, pixelHeight)
-  }
-  coverageMasks(native.data, generated.data, endpoint.style.color)
-  nativeContext.putImageData(native, 0, 0)
-  sdfContext.putImageData(generated, 0, 0)
-  const result: SdfRasterAlignment = {
-    signature,
-    baseline: correctedBaseline,
-    gain,
-    coverage: {
-      add: nativeMask,
-      remove: sdfMask,
-      left: originLeft - endpointLeft,
-      top: originTop - endpointTop,
-    },
-  }
-  prepared.rasterAlignments[side] = result
-  // Retain only a bounded set of small reusable calibration masks.
-  if (pixelWidth * pixelHeight <= 65536) {
-    if (documentCache.size >= 16) documentCache.delete(documentCache.keys().next().value!)
-    documentCache.set(signature, result)
-  }
-  return result
+  return { request, finish, create }
+}
+
+function sdfRasterAlignment(...args: Parameters<typeof prepareAlignment>) {
+  const job = prepareAlignment(...args)
+  return 'request' in job ? job.finish(calibrate(job.request, job.create)) : job
 }
 
 // Keep calibration local to each endpoint. Stop once either the glyph shapes
 // or their placement has moved too far for the measured pixels to correspond.
 const coverageWindow = 0.15
 
-function correctCoverage(
-  context: CanvasRenderingContext2D,
+function coverageDraw(
   calibration: SdfRasterAlignment,
   endpoint: Rect,
   current: Rect,
@@ -3096,6 +3020,12 @@ function correctCoverage(
   const top = current.top * frame.screen.height + masks.top * sy
   const width = (masks.add.width * sx) / ratio
   const height = (masks.add.height * sy) / ratio
+  return { masks, left, top, width, height, distance }
+}
+
+function correctCoverage(context: CanvasRenderingContext2D, draw: ReturnType<typeof coverageDraw>) {
+  if (!draw) return
+  const { masks, left, top, width, height, distance } = draw
   context.save()
   context.globalAlpha = 1 - easedOutlineProgress(distance / coverageWindow)
   context.globalCompositeOperation = 'destination-out'
@@ -3110,33 +3040,19 @@ function paintPreparedSdf(
   geometryProgress: number,
   outlineProgress: number,
   placement?: Rect,
+  background?: BackgroundPainter,
 ) {
-  const { layer, source, target, data, glyphCanvases, glyphImages, frames, overlayRoot } = prepared
+  const { layer, source, target, data, overlayRoot } = prepared
   const ownerDocument = layer.ownerDocument
   const frame = renderingFrame(ownerDocument, overlayRoot, source.frame)
   const ratio = Math.min(3, ownerDocument.defaultView?.devicePixelRatio || 1)
   const pixelWidth = Math.max(1, Math.round(frame.screen.width * ratio))
   const pixelHeight = Math.max(1, Math.round(frame.screen.height * ratio))
-  if (layer.width !== pixelWidth) layer.width = pixelWidth
-  if (layer.height !== pixelHeight) layer.height = pixelHeight
-  layer.style.width = `${frame.screen.width}px`
-  layer.style.height = `${frame.screen.height}px`
-  layer.style.transform = `translate3d(${frame.screen.left}px, ${frame.screen.top}px, 0)`
-  const context = layer.getContext('2d')
-  if (!context) return
-  context.setTransform(ratio, 0, 0, ratio, 0, 0)
-  context.clearRect(0, 0, frame.screen.width, frame.screen.height)
-  context.imageSmoothingEnabled = true
   const current = interpolateRect(source.rect, target.rect, geometryProgress)
   const sx = placement ? placement.width / current.width : 1
   const sy = placement ? placement.height / current.height : 1
-  if (placement) {
-    // Apply placement before rasterization so fractional offsets never
-    // resample the finished canvas or round its full viewport bounds.
-    context.transform(sx, 0, 0, sy,
-      (placement.left - current.left * sx) * frame.screen.width,
-      (placement.top - current.top * sy) * frame.screen.height)
-  }
+  const tx = placement ? (placement.left - current.left * sx) * frame.screen.width : 0
+  const ty = placement ? (placement.top - current.top * sy) * frame.screen.height : 0
   const colorProgress = smoothColorProgress(outlineProgress)
   const color = {
     red: Math.round(interpolate(source.style.color.red, target.style.color.red, colorProgress)),
@@ -3145,7 +3061,6 @@ function paintPreparedSdf(
     ),
     blue: Math.round(interpolate(source.style.color.blue, target.style.color.blue, colorProgress)),
   }
-  const renderedGlyphs = new Set<string>()
   const start = sdfRasterAlignment(prepared, source, data.sourceRun, 'source', frame, ratio)
   const end = sdfRasterAlignment(prepared, target, data.targetRun, 'target', frame, ratio)
   const gain = interpolate(start.gain, end.gain, outlineProgress)
@@ -3159,6 +3074,11 @@ function paintPreparedSdf(
     rgba[4 * alpha + 2] = color.blue
     rgba[4 * alpha + 3] = adjustedAlpha(alpha, gain)
   }
+  const fromStart = Math.max(geometryProgress, outlineProgress)
+  const fromEnd = Math.max(1 - geometryProgress, 1 - outlineProgress)
+  const startMask = coverageDraw(start, source.rect, current, frame, ratio, fromStart)
+  const endMask = coverageDraw(end, target.rect, current, frame, ratio, fromEnd)
+  const draws = []
   for (let index = 0; index < data.sourceRun.glyphs.length; index += 1) {
     const sourceGlyph = data.sourceRun.glyphs[index]
     const targetGlyph = data.targetRun.glyphs[index]
@@ -3184,52 +3104,65 @@ function paintPreparedSdf(
       ),
       geometryProgress,
     )
-    let glyphCanvas = glyphCanvases.get(glyphKey)
-    if (!glyphCanvas) {
-      glyphCanvas = ownerDocument.createElement('canvas')
-      glyphCanvas.width = compiled.size
-      glyphCanvas.height = compiled.size
-      glyphCanvases.set(glyphKey, glyphCanvas)
-    }
-    if (!renderedGlyphs.has(glyphKey)) {
-      let sdfFrame = frames.get(glyphKey)
-      if (!sdfFrame) {
-        sdfFrame = new Uint8ClampedArray(compiled.size * compiled.size)
-        frames.set(glyphKey, sdfFrame)
-      }
-      renderFontMorphSdfAlphaFrame(compiled, outlineProgress, sdfFrame, {
-        coverageRamp: fontMorphSdfCoverageRamp(
-          compiled,
-          box.width * frame.screen.width * sx,
-          box.height * frame.screen.height * sy,
-          ratio,
-        ),
-      })
-      const glyphContext = glyphCanvas.getContext('2d')
-      if (!glyphContext) continue
-      let image = glyphImages.get(glyphKey)
-      if (!image) {
-        image = glyphContext.createImageData(compiled.size, compiled.size)
-        glyphImages.set(glyphKey, image)
-      }
-      const pixels = new Uint32Array(image.data.buffer, image.data.byteOffset, sdfFrame.length)
-      for (let pixel = 0; pixel < sdfFrame.length; pixel++) pixels[pixel] = palette[sdfFrame[pixel]]
-      glyphContext.putImageData(image, 0, 0)
-      renderedGlyphs.add(glyphKey)
-    }
-    context.drawImage(
-      glyphCanvas,
-      box.left * frame.screen.width,
-      box.top * frame.screen.height,
-      box.width * frame.screen.width,
-      box.height * frame.screen.height,
-    )
+    draws.push({
+      glyphKey: data.glyphs[glyphKey] ? glyphKey : sourceGlyph.unicode,
+      left: box.left * frame.screen.width, top: box.top * frame.screen.height,
+      width: box.width * frame.screen.width, height: box.height * frame.screen.height,
+    })
   }
-  const fromStart = Math.max(geometryProgress, outlineProgress)
-  const fromEnd = Math.max(1 - geometryProgress, 1 - outlineProgress)
-  correctCoverage(context, start, source.rect, current, frame, ratio, fromStart)
-  correctCoverage(context, end, target.rect, current, frame, ratio, fromEnd)
-  context.globalAlpha = 1
+  // Measure the exact draw list, including texture padding, accents, and
+  // endpoint residuals. A DOM text box cannot bound a spring or a swash.
+  let x = 0, y = 0, width = pixelWidth, height = pixelHeight
+  if (configuration.compactSdfLayer && sx > 0 && sy > 0 && draws.length) {
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+    for (const draw of [...draws, startMask, endMask]) {
+      if (!draw) continue
+      left = Math.min(left, draw.left)
+      top = Math.min(top, draw.top)
+      right = Math.max(right, draw.left + draw.width)
+      bottom = Math.max(bottom, draw.top + draw.height)
+    }
+    // Only translate by whole device pixels. Grow in chunks to avoid
+    // reallocating the backing store on every frame of a size change.
+    x = Math.max(0, Math.floor((left * sx + tx) * ratio) - 2)
+    y = Math.max(0, Math.floor((top * sy + ty) * ratio) - 2)
+    const w = Math.ceil((right * sx + tx) * ratio) + 2 - x
+    const h = Math.ceil((bottom * sy + ty) * ratio) + 2 - y
+    width = Math.min(pixelWidth, Math.max(layer.width, Math.ceil(w / 64) * 64))
+    height = Math.min(pixelHeight, Math.max(layer.height, Math.ceil(h / 64) * 64))
+    x = Math.min(x, pixelWidth - width)
+    y = Math.min(y, pixelHeight - height)
+  }
+  const request = { draws, width, height, x, y, sx, sy, tx, ty, ratio, outlineProgress, palette }
+  const present = (bitmap?: ImageBitmap) => {
+    if (layer.width !== width) layer.width = width
+    if (layer.height !== height) layer.height = height
+    const ux = frame.screen.width / pixelWidth
+    const uy = frame.screen.height / pixelHeight
+    layer.style.width = `${width * ux}px`
+    layer.style.height = `${height * uy}px`
+    layer.style.transform = `translate3d(${frame.screen.left + x * ux}px, ${frame.screen.top + y * uy}px, 0)`
+    const context = layer.getContext('2d')
+    if (!context) return
+    context.resetTransform()
+    context.clearRect(0, 0, width, height)
+    if (bitmap) {
+      context.drawImage(bitmap, 0, 0)
+      context.setTransform(ratio, 0, 0, ratio, -x, -y)
+      context.transform(sx, 0, 0, sy, tx, ty)
+    } else {
+      prepared.paint ??= createPainter(data.glyphs, (size) => {
+        const canvas = ownerDocument.createElement('canvas')
+        canvas.width = canvas.height = size
+        return canvas
+      })
+      prepared.paint(context, request)
+    }
+    correctCoverage(context, startMask)
+    correctCoverage(context, endMask)
+  }
+  if (!background) return present()
+  return background.paint(request).then(bitmap => ({ bitmap, present }), () => ({ bitmap: undefined, present }))
 }
 
 function polygonPath(points: Polygon) {
@@ -3305,6 +3238,7 @@ function paintPreparedMorph(
  */
 function mountFontMorphSession(prepared: RenderedMorph): FontMorphRenderSession {
   return {
+    liveSdf: prepared.renderer === 'sdf' ? prepared : undefined,
     get element() {
       return prepared.layer
     },
@@ -3615,6 +3549,7 @@ function emitRecordedMorph(
 
 function cleanup(morph: ActiveMorph, keepFrame = false) {
   if (activeMorph !== morph) return
+  morph.painter?.dispose()
   morph.observer.disconnect()
   window.clearTimeout(morph.timeout)
   if (morph.frame !== null) cancelAnimationFrame(morph.frame)
@@ -3713,6 +3648,24 @@ async function animateTo(morph: ActiveMorph, targetElement: HTMLElement) {
       session.destroy()
       return
     }
+    // Keep the source clone visible until both calibrations are ready. Never
+    // spend the animation clock on setup or resurrect superseded navigation.
+    if (session.liveSdf) {
+      morph.painter?.dispose()
+      morph.painter = configuration.createSdfPainter?.(session.liveSdf.data.glyphs)
+    }
+    if (session.liveSdf && configuration.calibrateSdf) {
+      const sdf = session.liveSdf
+      const frame = renderingFrame(sdf.layer.ownerDocument, sdf.overlayRoot, sdf.source.frame)
+      await Promise.all([
+        warmAlignment(sdf, sdf.target, 'target', frame),
+        Promise.resolve(morph.sourceReady).then(() => warmAlignment(sdf, sdf.source, 'source', frame)),
+      ])
+    }
+    if (activeMorph !== morph || attempt !== morph.attempt) {
+      session.destroy()
+      return
+    }
     const sourceHandoffLayer = morph.layer
     sourceHandoffLayer.classList.remove('font-morph-layer')
     sourceHandoffLayer.classList.add('font-morph-source-layer')
@@ -3794,6 +3747,10 @@ function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: 
     else session.setEndpoints(destination, session.target)
     startEndpointHandoff(morph, destination.element)
     emitRecordedMorph(morph.key, 0, duration, session.source, session.target, segment)
+    if (morph.painter) {
+      if (morph.frame !== null) cancelAnimationFrame(morph.frame)
+      morph.frame = requestAnimationFrame(paint)
+    }
   }
   if (morph.controller) {
     morph.retarget(target)
@@ -3825,6 +3782,12 @@ function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: 
     if (activeMorph !== morph) return
     refreshBlendRoot(morph.blendRoot, morph.layer.ownerDocument)
     const elapsed = (time - startedAt) / duration
+    if (elapsed >= 1 && morph.painter && !morph.awaiting) {
+      // The final frame is the actual DOM endpoint. Avoid rasterizing an
+      // invisible full glyph run synchronously just to throw it away.
+      cleanup(morph)
+      return
+    }
     const returning = segment.to === 0
     const currentTarget = findMatchingEndpoint(
       morph.layer.ownerDocument,
@@ -3842,9 +3805,9 @@ function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: 
       else session.setEndpoints(session.source, currentTarget)
       startEndpointHandoff(morph, currentTarget.element)
     }
-    lastTime = Math.min(1, Math.max(0, elapsed))
-    last = samplePath(lastTime, segment, session.source.rect, session.target.rect)
-    const { rect: currentRect, geometry: geometryProgress, phase: linearProgress } = last
+    const tick = Math.min(1, Math.max(0, elapsed))
+    const sample = samplePath(tick, segment, session.source.rect, session.target.rect)
+    const { rect: currentRect, geometry: geometryProgress, phase: linearProgress } = sample
     if (!currentTarget && !isInCaptureFrame(currentRect)) {
       cleanup(morph)
       return
@@ -3853,46 +3816,72 @@ function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: 
       cleanup(morph)
       return
     }
-    // Position/size retain the shared-element ease. Outline progress uses a
-    // gentler symmetric curve so the shape settles before the native handoff.
-    if (morph.sourceHandoffLayer) {
-      setDomHandoffLayerBox(
-        morph.sourceHandoffLayer,
-        session.source.rect,
-        currentRect,
-        morph.layer.ownerDocument,
-        morph.blendRoot,
-      )
-    }
-    if (morph.targetHandoffLayer) {
-      setDomHandoffLayerBox(
-        morph.targetHandoffLayer,
-        session.target.rect,
-        currentRect,
-        morph.layer.ownerDocument,
-        morph.blendRoot,
-      )
-    }
-    const handoff = endpointHandoffOpacities(linearProgress, duration, !segment.motion, !segment.motion)
-    if (morph.sourceHandoffLayer) {
-      morph.sourceHandoffLayer.style.opacity = String(handoff.source)
-    }
-    if (morph.targetHandoffLayer) {
-      morph.targetHandoffLayer.style.opacity = String(handoff.destination)
-    }
     const progress = easedOutlineProgress(linearProgress)
-    session.render(geometryProgress, progress, handoff.renderer, segment.motion && currentRect)
-    morph.lastFrame = { rect: currentRect, progress }
+    const path = segment
+    const commit = (staged?: Awaited<ReturnType<typeof paintPreparedSdf>>) => {
+      if (activeMorph !== morph || path !== segment) {
+        staged?.bitmap?.close()
+        return
+      }
+      lastTime = tick
+      last = sample
+      // Position/size retain the shared-element ease. Outline progress uses a
+      // gentler symmetric curve so the shape settles before the native handoff.
+      if (morph.sourceHandoffLayer) {
+        setDomHandoffLayerBox(
+          morph.sourceHandoffLayer,
+          session.source.rect,
+          currentRect,
+          morph.layer.ownerDocument,
+          morph.blendRoot,
+        )
+      }
+      if (morph.targetHandoffLayer) {
+        setDomHandoffLayerBox(
+          morph.targetHandoffLayer,
+          session.target.rect,
+          currentRect,
+          morph.layer.ownerDocument,
+          morph.blendRoot,
+        )
+      }
+      const handoff = endpointHandoffOpacities(linearProgress, duration, !segment.motion, !segment.motion)
+      if (morph.sourceHandoffLayer) {
+        morph.sourceHandoffLayer.style.opacity = String(handoff.source)
+      }
+      if (morph.targetHandoffLayer) {
+        morph.targetHandoffLayer.style.opacity = String(handoff.destination)
+      }
+      if (staged) {
+        morph.layer.style.opacity = String(handoff.renderer)
+        staged.present(staged.bitmap)
+        staged.bitmap?.close()
+      } else {
+        session.render(geometryProgress, progress, handoff.renderer, segment.motion && currentRect)
+      }
+      morph.lastFrame = { rect: currentRect, progress }
 
-    if (elapsed < 1 || morph.awaiting) {
-      morph.frame = requestAnimationFrame(paint)
-    } else {
-      // Reveal the real endpoint in this paint. A separate frame of the
-      // transformed DOM clone can rasterize heavier than the settled text
-      // (notably regular sans on Windows), producing a one-frame weight flash.
-      // cleanup pins the endpoint visible before removing the overlay.
-      cleanup(morph)
+      if (elapsed < 1 || morph.awaiting) {
+        morph.frame = requestAnimationFrame(paint)
+      } else {
+        // Reveal the real endpoint in this paint. A separate frame of the
+        // transformed DOM clone can rasterize heavier than the settled text
+        // (notably regular sans on Windows), producing a one-frame weight flash.
+        // cleanup pins the endpoint visible before removing the overlay.
+        cleanup(morph)
+      }
     }
+    // Only one job in flight. Commit its matching handoff and geometry together,
+    // and never use an unpainted sample to calculate a reversal's velocity.
+    if (session.liveSdf && morph.painter && elapsed < 1) {
+      const pending = paintPreparedSdf(session.liveSdf, geometryProgress, progress,
+        segment.motion && currentRect, morph.painter)
+      if (pending) {
+        void pending.then(commit)
+        return
+      }
+    }
+    commit()
   }
 
   morph.frame = requestAnimationFrame(paint)
@@ -4330,7 +4319,15 @@ export function beginFontMorph(key: string, from?: FontMorphProgressController) 
   observer.observe(document.documentElement, { attributeFilter: ['lang'] })
   observer.observe(document.body, { childList: true, subtree: true })
   morph.timeout = window.setTimeout(() => cleanup(morph), DESTINATION_TIMEOUT_MS)
-  if (!transfer) void prepareFontMorph(key).catch(() => undefined)
+  // The source is available before the router loads the next page. Calibrate
+  // it concurrently, then validate the run and geometry again at handoff.
+  if (!transfer) {
+    morph.sourceReady = prepareCaptured(source).then(async (data) => {
+      if (!data || !configuration.calibrateSdf || activeMorph !== morph) return
+      const frame = renderingFrame(document, blendRoot, source.frame)
+      await warmAlignment({ data, layer, rasterAlignments: {} }, source, 'source', frame)
+    }).catch(() => undefined)
+  }
   requestAnimationFrame(discover)
   return true
 }

@@ -17,6 +17,7 @@ const entries = [
   'src/index.ts',
   'src/compiler/index.ts',
   'src/sdf-runtime/index.ts',
+  'src/worker.ts',
   'src/build/index.ts',
   'src/cli.ts',
 ]

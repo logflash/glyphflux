@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { paintFlatGlyph } from '../sdf-runtime/flat'
 import {
   compileSdfGlyphPair,
   compileSdfTextMorph,
@@ -107,6 +108,27 @@ function inkMass(field: Uint8ClampedArray) {
 }
 
 describe('distance-field structural correspondence', () => {
+  it('packs identical colors for all 65,536 distance pairs, including reversals', () => {
+    const endpoint = (distance: Uint8Array) => ({
+      fontInstanceId: 'test', glyphId: 1, advanceWidth: 1, distance,
+      textureBounds: { xMin: 0, xMax: 1, yMin: 0, yMax: 1 },
+    })
+    const pair = {
+      size: 256, unicode: 'A', warpRegions: [], maximumDistance: 64,
+      source: endpoint(Uint8Array.from({ length: 65536 }, (_, i) => i >>> 8)),
+      target: endpoint(Uint8Array.from({ length: 65536 }, (_, i) => i & 255)),
+    }
+    const pixels = new Uint32Array(65536)
+    for (const t of [0, 0.05, 0.5, 0.85, 1, 0.3748, 0.01]) {
+      const palette = Uint32Array.from({ length: 256 }, (_, i) => i * 0x01010101 + t * 37)
+      for (const coverageRamp of [4, 19.347, 127]) {
+        const alpha = renderFontMorphSdfAlphaFrame(pair, t, undefined, { coverageRamp })
+        paintFlatGlyph(pair, t, coverageRamp, palette, pixels)
+        expect(pixels.every((value, i) => value === palette[alpha[i]])).toBe(true)
+      }
+    }
+  })
+
   it('keeps spatial antialiasing near one physical pixel at different display scales', () => {
     const pair = { size: 128, maximumDistance: 64 }
 
