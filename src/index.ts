@@ -414,6 +414,7 @@ interface EndpointVisibilityLock {
 }
 
 interface ActiveMorph {
+  stopFollowingScroll?: () => void
   sourceReady?: Promise<void>
   painter?: BackgroundPainter
   lastFrame?: { rect: Rect; progress: number }
@@ -723,14 +724,14 @@ function browserTextBaseline(
   return (lineHeight - ascent - descent) / 2 + ascent
 }
 
-function captureEndpoint(element: HTMLElement): GlyphEndpoint | null {
+function captureEndpoint(element: HTMLElement, capture?: CaptureFrame): GlyphEndpoint | null {
   const text = element.textContent?.trim()
   const bounds = element.getBoundingClientRect()
   if (!text || bounds.width <= 0 || bounds.height <= 0) return null
 
   const ownerWindow = element.ownerDocument.defaultView
   const style = ownerWindow?.getComputedStyle(element) ?? getComputedStyle(element)
-  const frame = captureFrame(element.ownerDocument)
+  const frame = capture ?? captureFrame(element.ownerDocument)
   const rect = normalizedRect(bounds, frame)
   const logical = logicalRect(rect, frame)
   const fontSize = Number.parseFloat(style.fontSize) || 16
@@ -788,10 +789,11 @@ function findMatchingEndpoint(
   expected: RecordedGlyphEndpoint,
   text: string,
   except?: HTMLElement,
+  frame?: CaptureFrame,
 ) {
   for (const element of ownerDocument.querySelectorAll<HTMLElement>(selectorFor(key))) {
     if (element === except || !element.isConnected) continue
-    const endpoint = captureEndpoint(element)
+    const endpoint = captureEndpoint(element, frame)
     if (!endpoint || endpoint.style.fontRole !== expected.style.fontRole) continue
     if (endpoint.text !== text) continue
     if (
@@ -1088,7 +1090,7 @@ function createBlendRoot(endpoint: GlyphEndpoint, replay = false, hostRoot?: HTM
   return root
 }
 
-function refreshBlendRoot(root: HTMLElement, ownerDocument: Document, hostRoot?: HTMLElement) {
+function refreshBlendRoot(root: HTMLElement, ownerDocument: Document, hostRoot?: HTMLElement, capture?: CaptureFrame) {
   if (hostRoot) {
     root.style.position = 'absolute'
     root.style.inset = '0'
@@ -1096,8 +1098,10 @@ function refreshBlendRoot(root: HTMLElement, ownerDocument: Document, hostRoot?:
     root.style.removeProperty('height')
     return
   }
-  const frame = captureFrame(ownerDocument)
-  root.style.position = 'fixed'
+  const frame = capture ?? captureFrame(ownerDocument)
+  // An absolute live root scrolls with the document on the compositor.
+  // Keep it at the document origin even as the viewport moves.
+  if (!root.style.position) root.style.position = 'fixed'
   root.style.inset = 'auto'
   root.style.left = `${frame.screen.left}px`
   root.style.top = `${frame.screen.top}px`
@@ -2885,9 +2889,12 @@ function prepareAlignment(
   frame: CaptureFrame,
   ratio: number,
 ) {
+  // A moving endpoint carries its calibrated mask with it. Within this
+  // session only changes to its metrics or rasterization require new pixels.
   const signature = JSON.stringify({
     text: endpoint.text,
-    rect: endpoint.rect,
+    width: endpoint.rect.width,
+    height: endpoint.rect.height,
     style: endpoint.style,
     instance: endpoint.outlineInstance,
     fonts: fontReadiness(prepared.layer.ownerDocument, endpoint.style, fontSize(endpoint), endpoint.text),
@@ -2903,7 +2910,9 @@ function prepareAlignment(
     documentCache = new Map()
     sdfRasterAlignmentCache.set(ownerDocument, documentCache)
   }
-  const shared = documentCache.get(signature)
+  // Separate sessions can start at different subpixel positions.
+  const cacheKey = `${signature}:${endpoint.rect.left}:${endpoint.rect.top}`
+  const shared = documentCache.get(cacheKey)
   // A reverse traversal reuses the exact compiled run on the opposite side.
   if (shared?.run === run) {
     prepared.rasterAlignments[side] = shared.result
@@ -2980,7 +2989,7 @@ function prepareAlignment(
     const budget = 16 * 65536
     const pixels = masks ? pixelWidth * pixelHeight : 0
     if (documentCache && pixels <= budget) {
-      documentCache.delete(signature)
+      documentCache.delete(cacheKey)
       let total = pixels
       for (const entry of documentCache.values()) total += entry.pixels
       for (const [key, entry] of documentCache) {
@@ -2988,7 +2997,7 @@ function prepareAlignment(
         total -= entry.pixels
         documentCache.delete(key)
       }
-      documentCache.set(signature, { run, result, pixels })
+      documentCache.set(cacheKey, { run, result, pixels })
     }
     return result
   }
@@ -3124,14 +3133,16 @@ function paintPreparedSdf(
     }
     // Only translate by whole device pixels. Grow in chunks to avoid
     // reallocating the backing store on every frame of a size change.
-    x = Math.max(0, Math.floor((left * sx + tx) * ratio) - 2)
-    y = Math.max(0, Math.floor((top * sy + ty) * ratio) - 2)
+    // A pending bitmap can scroll back into view before presentation.
+    // Keep the offscreen part of a run when it fits the backing store.
+    x = Math.floor((left * sx + tx) * ratio) - 2
+    y = Math.floor((top * sy + ty) * ratio) - 2
     const w = Math.ceil((right * sx + tx) * ratio) + 2 - x
     const h = Math.ceil((bottom * sy + ty) * ratio) + 2 - y
     width = Math.min(pixelWidth, Math.max(layer.width, Math.ceil(w / 64) * 64))
     height = Math.min(pixelHeight, Math.max(layer.height, Math.ceil(h / 64) * 64))
-    x = Math.min(x, pixelWidth - width)
-    y = Math.min(y, pixelHeight - height)
+    if (!background || w > width) x = Math.max(0, Math.min(x, pixelWidth - width))
+    if (!background || h > height) y = Math.max(0, Math.min(y, pixelHeight - height))
   }
   const request = { draws, width, height, x, y, sx, sy, tx, ty, ratio, outlineProgress, palette }
   const present = (bitmap?: ImageBitmap) => {
@@ -3549,6 +3560,7 @@ function emitRecordedMorph(
 
 function cleanup(morph: ActiveMorph, keepFrame = false) {
   if (activeMorph !== morph) return
+  morph.stopFollowingScroll?.()
   morph.painter?.dispose()
   morph.observer.disconnect()
   window.clearTimeout(morph.timeout)
@@ -3575,7 +3587,9 @@ export function interruptFontMorph(key: string) {
   if (!morph || morph.key !== key) return
   const { rect, progress } = morph.lastFrame ?? { rect: morph.source.rect, progress: 0 }
   const overlay = morph.blendRoot
-  const bounds = overlay.getBoundingClientRect()
+  const bounds = overlay.style.position === 'absolute'
+    ? renderingFrame(overlay.ownerDocument, overlay).screen
+    : overlay.getBoundingClientRect()
   cleanup(morph, true)
   return {
     text: morph.source.text,
@@ -3700,12 +3714,34 @@ function samplePath(t: number, segment: MorphSegment | undefined, source: Rect, 
   return { phase, geometry, rect }
 }
 
+function scrollsWithPage(element: HTMLElement) {
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    const position = getComputedStyle(node).position
+    if (position === 'fixed' || position === 'sticky') return false
+    if (node === document.body && position !== 'static') return false
+  }
+  return !document.documentElement.classList.contains(configuration.recordingClass!)
+}
+
 function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: GlyphEndpoint) {
   const duration = Math.max(1, readDuration())
   let startedAt = performance.now()
   let segment: MorphSegment = { from: 0, to: 1 }
   let lastTime = 0
-  let last = samplePath(0, segment, session.source.rect, session.target.rect)
+  let lastSource = session.source.rect
+  let lastTarget = session.target.rect
+  let last = samplePath(0, segment, lastSource, lastTarget)
+  // Scroll events can outpace worker frames. Reposition the displayed bitmap
+  // at its painted phase without asking the worker to redraw the glyphs.
+  let follow: (() => void) | undefined
+  let anchor: HTMLElement | undefined
+  let pageRelative = false
+  const clipMargin = CSS.supports('overflow-clip-margin', '1px')
+  if (morph.painter) {
+    const onScroll = () => follow?.()
+    document.addEventListener('scroll', onScroll, true)
+    morph.stopFollowingScroll = () => document.removeEventListener('scroll', onScroll, true)
+  }
   if (morph.controller && morph.lastFrame) {
     const { rect, progress } = morph.lastFrame
     // Inverse smoothstep: a controller stores outline progress directly.
@@ -3723,7 +3759,9 @@ function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: 
     // Sample the derivative of the previous path at the last painted time.
     // This works for repeated turns independently of the display refresh rate.
     const dt = 0.0001
-    const next = samplePath(lastTime + dt, segment, session.source.rect, session.target.rect)
+    // A pending worker frame may already have measured a different scroll
+    // position. Differentiate against the endpoints of the painted frame.
+    const next = samplePath(lastTime + dt, segment, lastSource, lastTarget)
     const previousElapsed = duration * lastTime
     const controlledStart = morph.controller && !segment.motion
     // A small outline change can still span the viewport. Keep the natural
@@ -3778,9 +3816,18 @@ function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: 
       target,
     )
   }
+  // A retracting mobile toolbar changes viewport height on every scroll frame.
+  // Keep one pixel coordinate system while the width stays fixed. The overlay
+  // allows overflow and the live destination is still measured every frame.
+  let viewport = captureFrame(morph.layer.ownerDocument)
   const paint = (time: number) => {
     if (activeMorph !== morph) return
-    refreshBlendRoot(morph.blendRoot, morph.layer.ownerDocument)
+    const current = captureFrame(morph.layer.ownerDocument)
+    if (!session.liveSdf || current.screen.width !== viewport.screen.width ||
+      morph.layer.ownerDocument.documentElement.classList.contains(configuration.recordingClass!)) {
+      viewport = current
+    }
+    refreshBlendRoot(morph.blendRoot, morph.layer.ownerDocument, undefined, viewport)
     const elapsed = (time - startedAt) / duration
     if (elapsed >= 1 && morph.painter && !morph.awaiting) {
       // The final frame is the actual DOM endpoint. Avoid rasterizing an
@@ -3794,6 +3841,8 @@ function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: 
       morph.key,
       returning ? session.source : session.target,
       target.text,
+      undefined,
+      viewport,
     )
     // Navigation, active-navbar styling, resizing, orientation changes, and
     // scrolling can all reflow the destination while the morph is moving.
@@ -3824,6 +3873,8 @@ function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: 
         return
       }
       lastTime = tick
+      lastSource = session.source.rect
+      lastTarget = session.target.rect
       last = sample
       // Position/size retain the shared-element ease. Outline progress uses a
       // gentler symmetric curve so the shape settles before the native handoff.
@@ -3852,14 +3903,53 @@ function playMorph(morph: ActiveMorph, session: FontMorphRenderSession, target: 
       if (morph.targetHandoffLayer) {
         morph.targetHandoffLayer.style.opacity = String(handoff.destination)
       }
+      const root = morph.blendRoot.style
+      if (session.liveSdf && currentTarget && anchor !== currentTarget.element) {
+        anchor = currentTarget.element
+        pageRelative = scrollsWithPage(anchor)
+        root.position = pageRelative ? 'absolute' : 'fixed'
+        // Keep the canvas out of the document's scroll extent. Allow ink
+        // across the entire scroll range plus a viewport of overshoot.
+        root.overflow = pageRelative ? 'clip' : 'visible'
+        root.maxHeight = pageRelative ? '100%' : ''
+        if (clipMargin) {
+          root.overflowClipMargin = pageRelative
+            ? `${Math.max(document.documentElement.scrollHeight, document.documentElement.scrollWidth) + Math.max(innerWidth, innerHeight)}px`
+            : ''
+        }
+      }
+      // Without overflow-clip-margin, move the clipping viewport with each
+      // presented frame, leaving it attached to the page between frames.
+      const originX = pageRelative && !clipMargin ? window.scrollX : 0
+      const originY = pageRelative && !clipMargin ? window.scrollY : 0
+      if (!clipMargin) root.translate = pageRelative ? `${originX}px ${originY}px` : ''
       if (staged) {
         morph.layer.style.opacity = String(handoff.renderer)
         staged.present(staged.bitmap)
         staged.bitmap?.close()
+        const painted = currentRect
+        follow = () => {
+          if (path !== segment || !currentTarget?.element.isConnected) return
+          const bounds = currentTarget.element.getBoundingClientRect()
+          if (!bounds.width || !bounds.height) return
+          const { screen } = currentTarget.frame
+          const { left, top } = normalizedRect(bounds, currentTarget.frame)
+          const moved = { ...currentTarget.rect, left, top }
+          if (returning) lastSource = moved
+          else lastTarget = moved
+          last = samplePath(tick, path, lastSource, lastTarget)
+          const dx = (last.rect.left - painted.left) * screen.width + (pageRelative ? window.scrollX - originX : 0)
+          const dy = (last.rect.top - painted.top) * screen.height + (pageRelative ? window.scrollY - originY : 0)
+          morph.layer.style.translate = dx || dy ? `${dx}px ${dy}px` : ''
+          morph.lastFrame = { rect: last.rect, progress }
+        }
+        follow()
       } else {
+        follow = undefined
+        morph.layer.style.translate = pageRelative && clipMargin ? `${window.scrollX}px ${window.scrollY}px` : ''
         session.render(geometryProgress, progress, handoff.renderer, segment.motion && currentRect)
       }
-      morph.lastFrame = { rect: currentRect, progress }
+      morph.lastFrame = { rect: last.rect, progress }
 
       if (elapsed < 1 || morph.awaiting) {
         morph.frame = requestAnimationFrame(paint)
